@@ -20,6 +20,7 @@ import 'package:brentv/native_bridge.dart';
 import 'package:brentv/playback/embedded/controls.dart';
 import 'package:brentv/playback/embedded/options.dart';
 import 'package:brentv/playback/embedded/side_menu.dart';
+import 'package:brentv/playback/embedded/texture_size.dart';
 import 'package:brentv/playback/feeds.dart';
 import 'package:brentv/programme_guide.dart';
 
@@ -81,6 +82,7 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
   bool exiting = false;
   Future<void>? _exitFuture;
   bool fill = false;
+  ({Size source, Size? output})? _textureRequest;
   List<StreamSubscription> subscriptions = [];
   late final _guide = ProgrammeGuide(
     (id) => NativeBridge.instance.getNowNext(id),
@@ -197,6 +199,7 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
     subscriptions.addAll([
       player.stream.width.listen((_) => _refresh()),
       player.stream.height.listen((_) => _refresh()),
+      if (Platform.isLinux) player.stream.videoParams.listen((_) => _refresh()),
       player.stream.tracks.listen((_) => _refresh()),
       player.stream.track.listen((_) => _refresh()),
       player.stream.buffering.listen((_) => _refresh()),
@@ -306,7 +309,18 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
   Future<void> _applyOptions() async {
     final native = player.platform;
     if (native is! mk.NativePlayer) return;
-    for (final option in embeddedMpvProperties(widget.settings).entries) {
+    final properties = embeddedMpvProperties(widget.settings);
+    if (Platform.isLinux && !properties.containsKey('hwdec-codecs')) {
+      // MPEG-2 broadcast video can use the GPU, but mpv omits it from its
+      // default codec list. Keep the installed libmpv's other defaults.
+      final codecs = await native.getProperty('hwdec-codecs');
+      if (codecs.isNotEmpty &&
+          codecs != 'all' &&
+          !codecs.split(',').contains('mpeg2video')) {
+        await native.setProperty('hwdec-codecs', '$codecs,mpeg2video');
+      }
+    }
+    for (final option in properties.entries) {
       try {
         await native.setProperty(option.key, option.value);
       } catch (_) {
@@ -1061,6 +1075,40 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
 
   void toggleZoom() => setState(() => fill = !fill);
 
+  void _fitTexture(Size viewport) {
+    if (!Platform.isLinux) return;
+    final params = player.state.videoParams;
+    final width = params.dw, height = params.dh;
+    if (width == null || height == null || width <= 0 || height <= 0) return;
+    final rotated = params.rotate == 90 || params.rotate == 270;
+    final source = Size(
+      (rotated ? height : width).toDouble(),
+      (rotated ? width : height).toDouble(),
+    );
+    final output = fittedTextureSize(source, viewport, fill: fill);
+    final request = (source: source, output: output);
+    final previous = _textureRequest;
+    if (request == previous) return;
+    _textureRequest = request;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || exiting || _textureRequest != request) return;
+      try {
+        // media_kit resets its native texture when the source size changes.
+        // Clear its cached override if the new source needs the same size.
+        if (output != null && output == previous?.output) {
+          await videoController.setSize();
+          if (!mounted || exiting || _textureRequest != request) return;
+        }
+        await videoController.setSize(
+          width: output?.width.toInt(),
+          height: output?.height.toInt(),
+        );
+      } catch (_) {
+        // Playback can close while the texture resize is pending.
+      }
+    });
+  }
+
   Widget _bar(Widget child, {required bool visible}) => AnimatedOpacity(
     opacity: visible ? 1 : 0,
     duration: const Duration(milliseconds: 150),
@@ -1130,13 +1178,21 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
                       },
                       onDoubleTap: _toggleFullscreen,
                       onSecondaryTap: _toggleMenu,
-                      child: mkvideo.Video(
-                        key: key,
-                        controller: videoController,
-                        controls: mkvideo.NoVideoControls,
-                        fit: fill ? BoxFit.cover : BoxFit.contain,
-                        // Live TV keeps playing behind other windows.
-                        pauseUponEnteringBackgroundMode: false,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          _fitTexture(
+                            constraints.biggest *
+                                MediaQuery.devicePixelRatioOf(context),
+                          );
+                          return mkvideo.Video(
+                            key: key,
+                            controller: videoController,
+                            controls: mkvideo.NoVideoControls,
+                            fit: fill ? BoxFit.cover : BoxFit.contain,
+                            // Live TV keeps playing behind other windows.
+                            pauseUponEnteringBackgroundMode: false,
+                          );
+                        },
                       ),
                     ),
                   ),

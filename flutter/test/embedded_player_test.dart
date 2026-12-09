@@ -3,6 +3,7 @@ import 'package:brentv/models/media_type.dart';
 import 'package:brentv/models/settings.dart';
 import 'package:brentv/playback/embedded/options.dart';
 import 'package:brentv/playback/embedded/side_menu.dart';
+import 'package:brentv/playback/embedded/texture_size.dart';
 import 'package:brentv/playback/feeds.dart';
 import 'package:brentv/theme.dart';
 import 'package:flutter/material.dart';
@@ -19,6 +20,29 @@ Channel channel(int id, String name, {int quality = 0}) => Channel(
 );
 
 void main() {
+  test('texture follows the fitted picture in physical pixels', () {
+    const source = Size(1920, 1080);
+    const viewport = Size(900, 600);
+    expect(
+      fittedTextureSize(source, viewport, fill: false),
+      const Size(900, 507),
+    );
+    expect(
+      fittedTextureSize(source, viewport, fill: true),
+      const Size(1067, 600),
+    );
+    expect(
+      fittedTextureSize(const Size(1080, 1920), viewport, fill: false),
+      const Size(338, 600),
+    );
+    expect(fittedTextureSize(source, viewport * 2, fill: true), isNull);
+    expect(
+      fittedTextureSize(source, const Size(3840, 2160), fill: false),
+      isNull,
+    );
+    expect(fittedTextureSize(source, Size.zero, fill: false), isNull);
+  });
+
   test('settings become libmpv properties without disk cache', () {
     final properties = embeddedMpvProperties(
       Settings(cacheSecs: 3, demuxerMaxMb: 64),

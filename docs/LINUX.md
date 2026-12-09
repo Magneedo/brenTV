@@ -224,6 +224,11 @@ ignored and `mpv.conf` is not read. One libmpv instance plays every channel
 and feed change. Reconnects, alternate fallback, movie resume and recording
 through the player's connection behave as with external mpv.
 
+The Linux player sizes the render texture to the video area's physical
+pixels, capped at the source size. The decoder still receives the original
+stream. MPEG-2 is eligible for hardware decoding when the active backend
+supports it. An explicit `--hwdec-codecs` in Extra mpv arguments sets the list.
+
 The side menu (Tab, right-click or the top-right button) has four tabs:
 
 - Stream: measured input rate, buffered seconds, and alternate feeds. Cache
@@ -242,9 +247,16 @@ Keys are in the Shortcuts dialog: the external mpv keys above, plus Space/P
 play/pause, ←/→ seek 5 s, ↑/↓ or the wheel for volume, M mute, F or
 double-click fullscreen, Z fill/fit, and Esc to clear digits, close the menu,
 leave fullscreen, then close the player. With number-key switching on, digits
-and Enter jump to a channel number; otherwise 9/0 change the volume. Drawing video through Flutter costs more CPU than external mpv:
-1080p60 with VAAPI used about 48% of one core versus 16% on the development
-machine.
+and Enter jump to a channel number. When number-key switching is off, 9/0
+change the volume.
+
+On the development machine's isolated Wayland output (1914×1247 at 1×),
+fitting the texture used about 30% less GPU render-engine time for a tiled
+1080p60 H.264 clip and 39% less for a fullscreen 2160p30 H.264 clip. Both
+used VAAPI and had the same observed frame-drop counts. H.264 CPU load was
+close to the baseline. Enabling VAAPI for a 1080p60 MPEG-2 fixture reduced
+CPU use from about 77% to 45% of one core. External mpv still has less
+compositing overhead.
 
 ## dwl swallowing
 
