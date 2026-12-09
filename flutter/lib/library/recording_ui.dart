@@ -395,15 +395,12 @@ class RecordControl extends StatelessWidget {
           IconButton(
             tooltip: job == null ? 'Record now (R)' : 'Stop recording (R)',
             onPressed: () => toggleRecording(context, channel),
+            // Sized and colored like the player's other controls.
             icon: Icon(
               job == null
                   ? Icons.fiber_manual_record_outlined
                   : Icons.stop_circle,
-              // Sized and colored like the player's other controls.
-              size: 32,
-              color: job == null
-                  ? Colors.white
-                  : Theme.of(context).colorScheme.error,
+              color: job == null ? null : Theme.of(context).colorScheme.error,
             ),
           ),
           if (job != null)

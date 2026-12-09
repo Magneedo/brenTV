@@ -1,7 +1,7 @@
 # Linux
 
 brenTV targets x86_64 Artix on Wayland. It needs GTK 3 and mpv at runtime
-(libmpv is also used by the built-in player). The local file chooser uses
+(libmpv is also used by the embedded player). The local file chooser uses
 xdg-desktop-portal with its GTK backend. It starts no system services;
 runit needs no configuration.
 
@@ -190,7 +190,7 @@ play the HLS master with a bitrate cap; Auto and alternates remove the cap.
 Movies resume at their saved seconds and save progress on switch/end/quit.
 Live errors retry three times with 1, 2 and 4 second backoff, then advance
 through available alternate feeds. No provider URLs are written to logs or
-OSD; mpv's terminal output is discarded. Startup failures offer the built-in
+OSD; mpv's terminal output is discarded. Startup failures offer the embedded
 player.
 
 | Key | Action |
@@ -208,10 +208,43 @@ changes show an OSD note; channel changes update last watched.
 Last-channel toggling restores that channel's navigation list, including when
 its preferred alternate is playing. Favorite shortcuts use the live-favorites
 list for PGUP/PGDWN. Missing favorites and selecting the current favorite leave
-playback running. Favorites are read when the key is pressed. The built-in
-player also uses PgUp for the next channel.
+playback running. Favorites are read when the key is pressed. The embedded
+player uses the same keys.
 Reconnects check mpv's playlist-entry ID when available, so a delayed EOF from
 the old file cannot reconnect a different, healthy file.
+
+## Embedded player
+
+Settings → Playback → Player → Embedded mpv plays inside the brenTV window.
+It renders libmpv through media_kit's OpenGL texture and decodes with the
+hardware decoding setting (`auto-safe` when empty; VAAPI on the development
+machine). Cache, readahead, low latency and extra arguments apply as for
+external mpv; window, IPC, config and OSC options in extra arguments are
+ignored and `mpv.conf` is not read. One libmpv instance plays every channel
+and feed change. Reconnects, alternate fallback, movie resume and recording
+through the player's connection behave as with external mpv.
+
+The side menu (Tab, right-click or the top-right button) has four tabs:
+
+- Stream: measured input rate, buffered seconds, and alternate feeds. Cache
+  target and packet buffer limit start from Settings → Playback and can be
+  adjusted for the open player. Input rate measures what mpv reads and can
+  drop when the cache is full. These controls do not change the provider's
+  video encoding or cap the network transfer rate.
+- Channels: the list playback was opened from, or Favorites; selecting one
+  switches without closing the player.
+- Tracks: audio and subtitle tracks.
+- Info: feed, resolution, frame rate, bitrate, codecs, decoder, dropped frames
+  and buffered seconds. The low-latency profile skips stream probing, so the
+  frame rate is often unknown there.
+
+Keys are in the Shortcuts dialog: the external mpv keys above, plus Space/P
+play/pause, ←/→ seek 5 s, ↑/↓ or the wheel for volume, M mute, F or
+double-click fullscreen, Z fill/fit, and Esc to clear digits, close the menu,
+leave fullscreen, then close the player. With number-key switching on, digits
+and Enter jump to a channel number; otherwise 9/0 change the volume. Drawing video through Flutter costs more CPU than external mpv:
+1080p60 with VAAPI used about 48% of one core versus 16% on the development
+machine.
 
 ## dwl swallowing
 
@@ -245,7 +278,7 @@ Rebuild/restart dwl after changing its rules.
   Normal process exit removes the instance directory. After a crash, stale
   directories can be removed once no brenTV/mpv instance is using them.
 - A missing executable, IPC failure or rejected arguments offers the
-  built-in player. Check the configured executable with `mpv --version`.
+  embedded player. Check the configured executable with `mpv --version`.
 - The tested mpv version is 0.41. Resume resets the `start` property before
   the version-independent `loadfile … replace` command. Tests use lavfi locally, with null
   audio/video output and no provider access.
@@ -278,7 +311,7 @@ is Linux-only. DVR and Downloads are separate pages, hidden until first use.
 A hidden start page falls back to the first visible page. TV home follows the
 same order. On compact windows the bar scrolls horizontally.
 
-DVR needs ffmpeg (`pacman -S ffmpeg`). Use Record in the built-in player, R on
+DVR needs ffmpeg (`pacman -S ffmpeg`). Use Record in the embedded player, R on
 a focused live channel, Record now in a channel menu, or Record this program
 in the guide. External mpv also has a red Record control (right-click it for
 its hint). Its Record control or R records until the current program ends, or

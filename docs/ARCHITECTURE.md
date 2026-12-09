@@ -133,6 +133,9 @@ either.
    `script-message`s back for next/previous channel, alternate feed and
    quality. brendwl swallows mpv into the brenTV window through its
    `isterm` rule for the brenTV app_id; quitting mpv shows brenTV again.
+   The embedded alternative (`player.dart`, `playback/embedded/`) renders
+   libmpv into the brenTV window through media_kit's GL texture, with a side
+   menu for quality and alternate feeds, channels, tracks and stream info.
 7. **iOS playback.** Apple’s full-screen `AVPlayerViewController` exclusively,
    with standard controls and dismissal, AVKit PiP restoration, background
    audio, lock-screen controls, interruption and route-change handling.
@@ -201,7 +204,7 @@ and optional XMLTV use the separate, lazily requested adapters described above.
 
 `Playback.play(context, channel, siblings:)` (`playback/playback.dart`):
 Linux + `LinuxPlayer.mpv` → `ExternalMpv`; iOS always → `IosPlayer` (Apple’s
-full-screen system player); other desktop playback → built-in `Player`.
+full-screen system player); Linux + `LinuxPlayer.embedded` → embedded `Player`.
 The legacy iOS native-player preference is ignored. Desktop `siblings` is
 the list the channel came from, for next/previous.
 

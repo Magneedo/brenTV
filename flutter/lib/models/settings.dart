@@ -96,5 +96,7 @@ class Settings {
   }
 }
 
-/// How Linux plays streams: an external mpv window or the built-in player.
-enum LinuxPlayer { mpv, builtIn }
+/// How Linux plays streams: an external mpv window, or libmpv drawing inside
+/// the brenTV window. Stored by index; `embedded` replaced the former
+/// media_kit "built-in" player at the same index.
+enum LinuxPlayer { mpv, embedded }

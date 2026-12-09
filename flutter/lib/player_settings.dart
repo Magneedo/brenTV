@@ -96,6 +96,8 @@ class PlayerSettings extends StatelessWidget {
       }
     },
   );
+  bool get embedded => settings.linuxPlayer == LinuxPlayer.embedded;
+
   @override
   Widget build(BuildContext context) => Column(
     children: [
@@ -104,15 +106,16 @@ class PlayerSettings extends StatelessWidget {
         choice(
           'Player',
           settings.linuxPlayer.name,
-          {'mpv': 'External mpv', 'builtIn': 'Built-in'},
+          {'mpv': 'External mpv', 'embedded': 'Embedded mpv'},
           (v) => settings.linuxPlayer = LinuxPlayer.values.byName(v),
         ),
-        field(
-          context,
-          'mpv path',
-          settings.mpvPath,
-          (v) => settings.mpvPath = v.trim().isEmpty ? 'mpv' : v.trim(),
-        ),
+        if (!embedded)
+          field(
+            context,
+            'mpv path',
+            settings.mpvPath,
+            (v) => settings.mpvPath = v.trim().isEmpty ? 'mpv' : v.trim(),
+          ),
         choice('Hardware decoding', settings.hwdec, {
           for (final v in [
             'auto-safe',
@@ -123,7 +126,12 @@ class PlayerSettings extends StatelessWidget {
             'no',
             '',
           ])
-            v: v.isEmpty ? 'From mpv.conf' : v,
+            // The embedded player doesn't read mpv.conf.
+            v: v.isNotEmpty
+                ? v
+                : embedded
+                ? 'From mpv.conf (external only; auto-safe here)'
+                : 'From mpv.conf',
         }, (v) => settings.hwdec = v),
         field(
           context,
@@ -139,11 +147,12 @@ class PlayerSettings extends StatelessWidget {
           (v) => settings.demuxerMaxMb = int.parse(v),
           numeric: true,
         ),
-        toggle(
-          'Reuse one mpv window (fast switching)',
-          settings.mpvReuseWindow,
-          (v) => settings.mpvReuseWindow = v,
-        ),
+        if (!embedded)
+          toggle(
+            'Reuse one mpv window (fast switching)',
+            settings.mpvReuseWindow,
+            (v) => settings.mpvReuseWindow = v,
+          ),
         field(
           context,
           'Extra mpv arguments',

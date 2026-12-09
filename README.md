@@ -27,7 +27,7 @@ branched from upstream commit `6ed07a9` (2026-07-18), one commit after v2.0.2.
 - Search updates immediately by default; an optional typing delay and separate guide, player-title, XMLTV, quality-discovery and shortcut switches are in Settings.
 - Adaptive HLS playback with automatic quality; Apple’s standard playback controls on iOS.
 - Alternate feeds (FHD/HD/SD/backup) grouped automatically, switchable instantly, with manual overrides.
-- Linux: external mpv over IPC (hardware decoding, buffering settings, one reused window for fast switching, keys for next/previous channel and feeds), swallowed by dwl.
+- Linux: external mpv over IPC (hardware decoding, buffering settings, one reused window for fast switching, keys for next/previous channel and feeds), swallowed by dwl; or embedded mpv in the brenTV window with a side menu for quality, alternate feeds, channels and tracks.
 - iOS: native player with Picture-in-Picture, background audio and lock-screen controls. Live channels Apple can't play as provided are repackaged on the phone, MKV movies stream while they convert, and downloads finish as MP4.
 - Faster, incremental and transactional refresh that keeps favorites, history and positions and reports what it imported.
 

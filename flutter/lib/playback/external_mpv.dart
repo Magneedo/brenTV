@@ -227,12 +227,12 @@ class ExternalMpv {
     } catch (_) {
       await _stop();
       if (!context.mounted) return;
-      final builtIn = await showDialog<bool>(
+      final embedded = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('mpv could not play this stream'),
           content: const Text(
-            'Check the mpv executable and settings, or use the built-in player.',
+            'Check the mpv executable and settings, or use the embedded player.',
           ),
           actions: [
             TextButton(
@@ -241,15 +241,19 @@ class ExternalMpv {
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
-              child: const Text('Use built-in'),
+              child: const Text('Use embedded player'),
             ),
           ],
         ),
       );
-      if (builtIn == true && context.mounted) {
+      if (embedded == true && context.mounted) {
         final resolved = await preferredChannel(await offlineChannel(channel));
         if (!context.mounted) return;
-        await Playback.openBuiltIn(
+        if (!await prepareLibraryPlayback(context, resolved) ||
+            !context.mounted) {
+          return;
+        }
+        await Playback.openEmbedded(
           context,
           resolved,
           settings,

@@ -159,6 +159,57 @@ void main() {
       await db!.delete(recursive: true);
     }
   });
+  testWidgets('All filters catalog types and keeps the search term', (
+    tester,
+  ) async {
+    final f = Fixture();
+    addTearDown(f.close);
+    await tester.runAsync(() async {
+      await f.init(count: 1);
+      await sql('''
+UPDATE sources SET import_movies=1,import_series=1 WHERE id=1;
+UPDATE channels SET name='Match live' WHERE id=1;
+INSERT INTO channels(id,name,url,media_type,source_id,series_id,favorite) VALUES
+(2,'Match movie','fixture://movie',1,1,NULL,0),
+(3,'Match series','42',2,1,NULL,0),
+(4,'Match episode','fixture://episode',1,1,3,0);
+''');
+      final settings = await NativeBridge.instance.getSettings();
+      settings.showProgrammes = false;
+      settings.searchDelayMs = 400;
+      await NativeBridge.instance.updateSettings(settings);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Home(
+          home: HomeManager(filters: Filters(viewType: ViewType.all)),
+        ),
+      ),
+    );
+    await frames(tester);
+    Set<String> titles() => tester
+        .widgetList<ChannelTile>(find.byType(ChannelTile))
+        .map((tile) => tile.channel.name)
+        .toSet();
+    final items = {'Match live', 'Match movie', 'Match series'};
+    expect(titles(), items);
+    for (final (filter, title) in [
+      ('Movies', 'Match movie'),
+      ('Series', 'Match series'),
+      ('Live', 'Match live'),
+    ]) {
+      await tester.tap(find.widgetWithText(ChoiceChip, filter));
+      await frames(tester);
+      expect(titles(), {title});
+    }
+    await tester.enterText(find.byType(TextField).first, 'movie');
+    // Change the type before debounce; it should submit what is in the field.
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await frames(tester);
+    expect(titles(), {'Match movie'});
+    await tester.pumpWidget(const SizedBox());
+  }, skip: !native);
+
   testWidgets('Favorites tabs paginate categories and preserve channel state', (
     tester,
   ) async {

@@ -67,7 +67,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   final FocusNode _sortFocusNode = FocusNode(skipTraversal: true);
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _searchHeader = GlobalKey();
-  final GlobalKey _favoritesHeader = GlobalKey();
+  final GlobalKey _filterHeader = GlobalKey();
   late final _guide = ProgrammeGuide(NativeBridge.instance.getNowNext);
   StreamSubscription<void>? _guideInvalidation;
   int _gridColumns = 1;
@@ -80,6 +80,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int? previousScroll;
   bool scrolledDeepEnough = false;
   MediaType _favoriteMediaType = MediaType.livestream;
+  MediaType? _allMediaType;
   bool _moving = false;
   int? _movedTo;
 
@@ -87,6 +88,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       widget.home.filters.viewType == ViewType.favorites &&
       widget.home.filters.groupId == null &&
       widget.home.filters.seriesId == null;
+
+  bool get _allRoot =>
+      widget.home.filters.viewType == ViewType.all &&
+      widget.home.filters.groupId == null &&
+      widget.home.filters.seriesId == null &&
+      widget.home.filters.seasonId == null;
 
   bool get _canReorder =>
       _favoritesRoot && widget.home.filters.sort == SortType.provider;
@@ -125,10 +132,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   void _selectFavorites(MediaType type) {
     if (_selectedFavorites == type) return;
-    _debounce?.cancel();
-    setState(() {
+    _changeMediaFilter(() {
       widget.home.filters.favoriteGroups = type == MediaType.group;
       if (type != MediaType.group) _favoriteMediaType = type;
+    });
+  }
+
+  void _changeMediaFilter(VoidCallback select) {
+    _debounce?.cancel();
+    setState(() {
+      select();
       widget.home.filters.query = searchController.text;
       channels = [];
       currentlyFocusedChannel = 0;
@@ -287,11 +300,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     setState(() => isLoading = true);
     final page = more ? widget.home.filters.page + 1 : 1;
     final f = widget.home.filters;
+    final allMediaType = _allRoot ? _allMediaType : null;
     final request = Filters(
       query: f.query,
       sourceIds: f.sourceIds?.toList(),
       mediaTypes: _favoritesRoot && !f.favoriteGroups
           ? [_favoriteMediaType]
+          : allMediaType != null
+          ? [allMediaType]
           : f.mediaTypes?.toList(),
       viewType: f.viewType,
       page: page,
@@ -330,13 +346,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final position = _scrollController.position;
     final top = position.pixels;
     final bottom = top + position.viewportDimension;
-    final favoritesHeader =
-        _favoritesHeader.currentContext?.findRenderObject() as RenderBox?;
+    final filterHeader =
+        _filterHeader.currentContext?.findRenderObject() as RenderBox?;
     final gridTop =
         header.size.height +
-        ((favoritesHeader?.hasSize ?? false)
-            ? favoritesHeader!.size.height
-            : 0) +
+        ((filterHeader?.hasSize ?? false) ? filterHeader!.size.height : 0) +
         5;
     final stride = _rowHeight + 12;
     final first = math.max(0, ((top - gridTop) / stride).floor());
@@ -892,10 +906,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    if (_favoritesRoot)
+                    if (_allRoot || _favoritesRoot)
                       SliverToBoxAdapter(
                         child: Padding(
-                          key: _favoritesHeader,
+                          key: _filterHeader,
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                           child: Center(
                             child: Wrap(
@@ -903,31 +917,58 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                               spacing: 8,
                               runSpacing: 8,
                               children: [
-                                for (final tab in const [
-                                  (
-                                    MediaType.livestream,
-                                    'Channels',
-                                    Icons.live_tv,
-                                  ),
-                                  (MediaType.movie, 'Movies', Icons.movie),
-                                  (
-                                    MediaType.serie,
-                                    'Series',
-                                    Icons.video_library,
-                                  ),
-                                  (
-                                    MediaType.group,
-                                    'Categories',
-                                    Icons.folder_special,
-                                  ),
-                                ])
-                                  ChoiceChip(
-                                    label: Text(tab.$2),
-                                    avatar: Icon(tab.$3, size: 18),
-                                    showCheckmark: false,
-                                    selected: _selectedFavorites == tab.$1,
-                                    onSelected: (_) => _selectFavorites(tab.$1),
-                                  ),
+                                if (_allRoot)
+                                  for (final (type, label) in const [
+                                    (null, 'All'),
+                                    (MediaType.movie, 'Movies'),
+                                    (MediaType.serie, 'Series'),
+                                    (MediaType.livestream, 'Live'),
+                                  ])
+                                    ChoiceChip(
+                                      label: Text(label),
+                                      showCheckmark: false,
+                                      selected: _allMediaType == type,
+                                      onSelected:
+                                          type == null ||
+                                              widget.home.filters.mediaTypes
+                                                      ?.contains(type) ==
+                                                  true
+                                          ? (_) {
+                                              if (_allMediaType != type) {
+                                                _changeMediaFilter(
+                                                  () => _allMediaType = type,
+                                                );
+                                              }
+                                            }
+                                          : null,
+                                    ),
+                                if (_favoritesRoot)
+                                  for (final tab in const [
+                                    (
+                                      MediaType.livestream,
+                                      'Channels',
+                                      Icons.live_tv,
+                                    ),
+                                    (MediaType.movie, 'Movies', Icons.movie),
+                                    (
+                                      MediaType.serie,
+                                      'Series',
+                                      Icons.video_library,
+                                    ),
+                                    (
+                                      MediaType.group,
+                                      'Categories',
+                                      Icons.folder_special,
+                                    ),
+                                  ])
+                                    ChoiceChip(
+                                      label: Text(tab.$2),
+                                      avatar: Icon(tab.$3, size: 18),
+                                      showCheckmark: false,
+                                      selected: _selectedFavorites == tab.$1,
+                                      onSelected: (_) =>
+                                          _selectFavorites(tab.$1),
+                                    ),
                               ],
                             ),
                           ),

@@ -139,7 +139,7 @@ void main() {
     'Settings round-trip every new field including false and empty hwdec',
     () {
       final settings = Settings(
-        linuxPlayer: LinuxPlayer.builtIn,
+        linuxPlayer: LinuxPlayer.embedded,
         mpvPath: '/local/mpv',
         hwdec: '',
         cacheSecs: 0,

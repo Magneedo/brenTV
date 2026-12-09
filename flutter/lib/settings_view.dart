@@ -563,7 +563,7 @@ class _SettingsState extends State<SettingsView> {
                 ),
               if (Platform.isLinux)
                 _feature(
-                  'Automatic quality discovery',
+                  'Automatic quality discovery (external mpv)',
                   settings.autoQualityDiscovery,
                   (v) => settings.autoQualityDiscovery = v,
                   subtitle:

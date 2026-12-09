@@ -10,6 +10,7 @@ import 'package:brentv/models/channel.dart';
 import 'package:brentv/models/media_type.dart';
 import 'package:brentv/models/settings.dart';
 import 'package:brentv/native_bridge.dart';
+import 'package:brentv/playback/feeds.dart';
 import 'package:brentv/playback/playback.dart';
 import 'package:brentv/playback/mpv/ipc.dart';
 import 'package:brentv/player.dart';
@@ -312,7 +313,7 @@ void main() {
   );
 
   testWidgets(
-    'built-in local next previous reset position and skip nonlocal transients',
+    'embedded local next previous wrap, reset position and skip nonlocal transients',
     (tester) async {
       const video = MethodChannel('com.alexmercerind/media_kit_video');
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(video, (
@@ -340,7 +341,7 @@ void main() {
       });
       final f = await setup(tester);
       final dir = (await tester.runAsync(
-        () => Directory.systemTemp.createTemp('brentv-local-built-in-'),
+        () => Directory.systemTemp.createTemp('brentv-local-embedded-'),
       ))!;
       addTearDown(() => dir.delete(recursive: true));
       final files = <Channel>[];
@@ -377,7 +378,7 @@ void main() {
               channel: files[0],
               settings: Settings(
                 showProgrammes: false,
-                linuxPlayer: LinuxPlayer.builtIn,
+                linuxPlayer: LinuxPlayer.embedded,
               ),
               siblings: [
                 files[0],
@@ -394,13 +395,13 @@ void main() {
           await fixture.frames(tester, 50);
           if (check()) return;
         }
-        fail('Local built-in playback state timed out');
+        fail('Local embedded playback state timed out');
       }
 
       await wait(
         () => state.opening == false && state.player.state.width == 160,
       );
-      debugPrint('Built-in first local file decoded');
+      debugPrint('Embedded first local file decoded');
       await tester.runAsync(() async {
         final native = state.player.platform as mk.NativePlayer;
         await native.setProperty('pause', 'yes');
@@ -418,7 +419,7 @@ void main() {
             state.channel.sameAs(files[1]) == true &&
             state.player.state.width == 320,
       );
-      debugPrint('Built-in next local file decoded');
+      debugPrint('Embedded next local file decoded');
       await tester.runAsync(() async {
         expect(
           (await (state.player.platform as mk.NativePlayer).getProperty(
@@ -433,13 +434,45 @@ void main() {
             state.channel.sameAs(files[0]) == true &&
             state.player.state.width == 160,
       );
+      // Like external mpv, previous from the first entry wraps to the last.
       await tester.runAsync(() => state.adjacent(-1) as Future<void>);
-      expect(state.channel.sameAs(files[0]), isTrue);
+      await wait(
+        () =>
+            state.channel.sameAs(files[1]) == true &&
+            state.player.state.width == 320,
+      );
       expect(
         await tester.runAsync(() => fixture.sql(fixture.stateQuery)),
         before,
       );
       expect(f.requests, isEmpty);
+      // Switching from the open player also restores a catalog movie's seek.
+      final catalog = local('Saved movie', files[0].url!)..id = 101;
+      await tester.runAsync(() async {
+        await fixture.sql(
+          "INSERT INTO channels(id,name,url,media_type,source_id) "
+          "VALUES(101,'Saved movie','${catalog.url}',1,1); "
+          "INSERT INTO movie_positions(channel_id,position) VALUES(101,15);",
+        );
+        await state.switchFeed(Feed(catalog, catalog.url!));
+      });
+      await wait(
+        () =>
+            state.player.state.width == 160 &&
+            state.player.state.position >= const Duration(seconds: 14),
+      );
+      await tester.runAsync(
+        () => (state.player as mk.Player).seek(const Duration(seconds: 29)),
+      );
+      await wait(() => state.player.state.completed == true);
+      expect(find.text('Unable to open this stream.'), findsNothing);
+      await tester.runAsync(() async {
+        await state.switchFeed(Feed(files[1], files[1].url!));
+        expect(
+          await NativeBridge.instance.getMoviePosition(catalog.id!),
+          greaterThanOrEqualTo(29),
+        );
+      });
       await tester.runAsync(() => tester.pumpWidget(const SizedBox()));
       await fixture.frames(tester, 300);
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(

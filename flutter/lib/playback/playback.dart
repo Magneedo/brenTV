@@ -13,9 +13,9 @@ import 'package:brentv/playback/ios_player.dart';
 import 'package:brentv/playback/feeds.dart';
 
 /// Opens a channel in the player that fits the platform and settings:
-/// Linux uses external mpv unless the built-in player is chosen; iOS uses
-/// Apple's full-screen system player exclusively. The built-in media_kit
-/// player is available only on desktop.
+/// Linux uses external mpv unless the embedded player is chosen; iOS uses
+/// Apple's full-screen system player exclusively. The embedded player
+/// (libmpv in the app window) is available only on desktop.
 ///
 /// [siblings] is the list the channel was picked from, for next/previous.
 class Playback {
@@ -27,6 +27,10 @@ class Playback {
   }) async {
     final listedChannel = channel;
     channel = await offlineChannel(channel);
+    settings ??= await NativeBridge.instance.getSettings();
+    final external =
+        Platform.isLinux && settings.linuxPlayer == LinuxPlayer.mpv;
+    if (!external && !Platform.isIOS) channel = await preferredChannel(channel);
     if (!context.mounted) return;
     if (!await prepareLibraryPlayback(context, channel)) {
       return;
@@ -36,10 +40,10 @@ class Playback {
       await showMediaTip(context, 'recording');
     }
     if (!context.mounted) return;
-    settings ??= await NativeBridge.instance.getSettings();
-    if (!channel.transient) NativeBridge.instance.addLastWatched(channel.id!);
-    if (!context.mounted) return;
-    if (Platform.isLinux && settings.linuxPlayer == LinuxPlayer.mpv) {
+    if (!channel.transient) {
+      NativeBridge.instance.addLastWatched(listedChannel.id!);
+    }
+    if (external) {
       await ExternalMpv.instance.play(
         context,
         listedChannel,
@@ -48,13 +52,13 @@ class Playback {
       );
       return;
     }
-    channel = await preferredChannel(channel);
-    if (!context.mounted) return;
     if (Platform.isIOS) {
+      channel = await preferredChannel(channel);
+      if (!context.mounted) return;
       await IosPlayer.open(context, channel, settings);
       return;
     }
-    await openBuiltIn(
+    await openEmbedded(
       context,
       channel,
       settings,
@@ -63,7 +67,7 @@ class Playback {
     );
   }
 
-  static Future<void> openBuiltIn(
+  static Future<void> openEmbedded(
     BuildContext context,
     Channel channel,
     Settings settings, {
