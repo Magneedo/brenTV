@@ -83,6 +83,9 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
   Future<void>? _exitFuture;
   bool fill = false;
   ({Size source, Size? output})? _textureRequest;
+  Timer? _textureCheck;
+  int _textureRetries = 0;
+  bool _watchingTexture = false;
   List<StreamSubscription> subscriptions = [];
   late final _guide = ProgrammeGuide(
     (id) => NativeBridge.instance.getNowNext(id),
@@ -196,6 +199,10 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
       return;
     }
     if (!mounted || exiting) return;
+    if (Platform.isLinux) {
+      videoController.rect.addListener(_checkTexture);
+      _watchingTexture = true;
+    }
     subscriptions.addAll([
       player.stream.width.listen((_) => _refresh()),
       player.stream.height.listen((_) => _refresh()),
@@ -1029,6 +1036,8 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
     _hideTimer?.cancel();
     _messageTimer?.cancel();
     _numberTimer?.cancel();
+    _textureCheck?.cancel();
+    if (_watchingTexture) videoController.rect.removeListener(_checkTexture);
     _tabs.dispose();
     _focus.dispose();
     _menuScope.dispose();
@@ -1090,22 +1099,50 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
     final previous = _textureRequest;
     if (request == previous) return;
     _textureRequest = request;
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted || exiting || _textureRequest != request) return;
-      try {
-        // media_kit resets its native texture when the source size changes.
-        // Clear its cached override if the new source needs the same size.
-        if (output != null && output == previous?.output) {
-          await videoController.setSize();
-          if (!mounted || exiting || _textureRequest != request) return;
-        }
-        await videoController.setSize(
-          width: output?.width.toInt(),
-          height: output?.height.toInt(),
-        );
-      } catch (_) {
-        // Playback can close while the texture resize is pending.
+    _textureRetries = 0;
+    WidgetsBinding.instance.addPostFrameCallback(
+      // media_kit resets its native texture when the source size changes.
+      // Clear its cached override if the new source needs the same size.
+      (_) => _applyTexture(
+        request,
+        clear: output != null && output == previous?.output,
+      ),
+    );
+  }
+
+  Future<void> _applyTexture(
+    ({Size source, Size? output}) request, {
+    required bool clear,
+  }) async {
+    bool current() => mounted && !exiting && _textureRequest == request;
+    if (!current()) return;
+    final output = request.output;
+    try {
+      if (clear) {
+        await videoController.setSize();
+        if (!current()) return;
       }
+      await videoController.setSize(
+        width: output?.width.toInt(),
+        height: output?.height.toInt(),
+      );
+    } catch (_) {
+      // Playback can close while the texture resize is pending.
+    }
+  }
+
+  /// media_kit's own source-size reset can land after this player's resize
+  /// and leave the texture at full source size. The reported texture size
+  /// shows it; resize again, a few times at most per request.
+  void _checkTexture() {
+    _textureCheck?.cancel();
+    _textureCheck = Timer(const Duration(milliseconds: 250), () {
+      final request = _textureRequest;
+      final size = videoController.rect.value?.size;
+      if (request == null || request.output == null) return;
+      if (size != request.source || _textureRetries >= 3) return;
+      _textureRetries++;
+      _applyTexture(request, clear: true);
     });
   }
 

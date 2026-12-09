@@ -224,10 +224,11 @@ ignored and `mpv.conf` is not read. One libmpv instance plays every channel
 and feed change. Reconnects, alternate fallback, movie resume and recording
 through the player's connection behave as with external mpv.
 
-The Linux player sizes the render texture to the video area's physical
-pixels, capped at the source size. The decoder still receives the original
-stream. MPEG-2 is eligible for hardware decoding when the active backend
-supports it. An explicit `--hwdec-codecs` in Extra mpv arguments sets the list.
+The embedded player sizes its render texture to the picture's on-screen size
+in physical pixels (the cropped size in Fill), never above the source size.
+The decoder still receives the original stream. MPEG-2 is eligible for
+hardware decoding when the backend supports it. An explicit `--hwdec-codecs`
+in Extra mpv arguments replaces the list. External mpv is unchanged.
 
 The side menu (Tab, right-click or the top-right button) has four tabs:
 
@@ -255,8 +256,10 @@ fitting the texture used about 30% less GPU render-engine time for a tiled
 1080p60 H.264 clip and 39% less for a fullscreen 2160p30 H.264 clip. Both
 used VAAPI and had the same observed frame-drop counts. H.264 CPU load was
 close to the baseline. Enabling VAAPI for a 1080p60 MPEG-2 fixture reduced
-CPU use from about 77% to 45% of one core. External mpv still has less
-compositing overhead.
+CPU use from about 77% to 45% of one core. External mpv still costs less.
+For a fullscreen 1080p60 H.264 clip, the embedded player with the fitted
+texture used about 50% of one core and 26% render-engine time. External mpv
+used about 12% and 3%.
 
 ## dwl swallowing
 
