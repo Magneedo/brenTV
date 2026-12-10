@@ -15,8 +15,8 @@ class TrackChoice {
   const TrackChoice(this.id, this.label);
 }
 
-/// The player's side menu: what is playing, quality and feeds, channels,
-/// audio and subtitle tracks, and stream details.
+/// The player's side menu: what is playing, input rate, buffering and feeds,
+/// channels, audio and subtitle tracks, and stream details.
 class PlayerMenu extends StatelessWidget {
   final Channel channel;
   final Channel? listed;

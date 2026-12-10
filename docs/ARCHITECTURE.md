@@ -135,7 +135,8 @@ either.
    `isterm` rule for the brenTV app_id; quitting mpv shows brenTV again.
    The embedded alternative (`player.dart`, `playback/embedded/`) renders
    libmpv into the brenTV window through media_kit's GL texture, with a side
-   menu for quality and alternate feeds, channels, tracks and stream info.
+   menu for input rate, buffering and alternate feeds, channels, tracks and
+   stream info.
 7. **iOS playback.** Apple’s full-screen `AVPlayerViewController` exclusively,
    with standard controls and dismissal, AVKit PiP restoration, background
    audio, lock-screen controls, interruption and route-change handling.
