@@ -1204,16 +1204,25 @@ pub fn sync_categories(
     source: i64,
     mt: u8,
     categories: &[(String, Option<String>, Option<u32>)],
+    preserve_counts: bool,
 ) -> Result<()> {
-    tx.execute("UPDATE source_categories SET ext_id = NULL, stream_count = NULL WHERE source_id = ? AND media_type = ?", params![source, mt])?;
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS seen_categories(name TEXT PRIMARY KEY); DELETE FROM seen_categories;")?;
-    let mut upsert = tx.prepare_cached("INSERT INTO source_categories(source_id, media_type, name, ext_id, stream_count) VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id, media_type, name) DO UPDATE SET ext_id=excluded.ext_id, stream_count=excluded.stream_count")?;
+    let mut upsert = tx.prepare_cached(
+        "INSERT INTO source_categories(source_id, media_type, name, ext_id, stream_count)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_id, media_type, name) DO UPDATE SET
+         ext_id=excluded.ext_id, stream_count=CASE WHEN ?6 THEN stream_count ELSE excluded.stream_count END
+         WHERE ext_id IS NOT excluded.ext_id OR (NOT ?6 AND stream_count IS NOT excluded.stream_count)"
+    )?;
     let mut seen = tx.prepare_cached("INSERT OR IGNORE INTO seen_categories VALUES (?)")?;
     for (name, id, count) in categories {
-        upsert.execute(params![source, mt, name, id, count])?;
+        upsert.execute(params![source, mt, name, id, count, preserve_counts])?;
         seen.execute([name])?;
     }
+    // Keep absent categories only when the user has an explicit rule for them.
     tx.execute("DELETE FROM source_categories WHERE source_id=? AND media_type=? AND listed=0 AND name NOT IN (SELECT name FROM seen_categories)", params![source,mt])?;
+    tx.execute("UPDATE source_categories SET ext_id=NULL, stream_count=NULL
+                WHERE source_id=? AND media_type=? AND listed=1 AND (ext_id IS NOT NULL OR stream_count IS NOT NULL)
+                AND name NOT IN (SELECT name FROM seen_categories)", params![source,mt])?;
     Ok(())
 }
 

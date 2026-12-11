@@ -236,7 +236,7 @@ pub async fn get_xtream(mut source: Source, _wipe: bool) -> Result<RefreshStats>
                             (name, get_serde_json_string(&c.category_id), count)
                         })
                         .collect::<Vec<_>>();
-                    sql::sync_categories(&tx, source_id, mt, &categories)?;
+                    sql::sync_categories(&tx, source_id, mt, &categories, false)?;
                     let mut groups = HashMap::new();
                     for (mut channel, key, position) in channels {
                         sql::set_channel_group_id(&mut groups, &mut channel, &tx, &source_id)?;
@@ -329,21 +329,18 @@ pub async fn fetch_categories(source_id: i64) -> Result<CategoryList> {
         }
         sql::do_tx(|tx| {
             for (mt, cats) in fetched {
-                // A category listing has no stream counts. Preserve counts already measured.
-                let stored = sql::get_source_categories(source_id)?;
+                // A category listing has no stream counts. Keep those measured at import.
                 let cats = cats
                     .into_iter()
                     .map(|c| {
-                        let name = c.category_name.trim().to_string();
-                        let count = stored
-                            .categories
-                            .iter()
-                            .find(|v| v.media_type == mt as u32 && v.name == name)
-                            .and_then(|v| v.stream_count);
-                        (name, get_serde_json_string(&c.category_id), count)
+                        (
+                            c.category_name.trim().to_string(),
+                            get_serde_json_string(&c.category_id),
+                            None,
+                        )
                     })
                     .collect::<Vec<_>>();
-                sql::sync_categories(tx, source_id, mt, &cats)?;
+                sql::sync_categories(tx, source_id, mt, &cats, true)?;
             }
             Ok(())
         })

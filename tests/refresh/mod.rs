@@ -186,7 +186,9 @@ async fn selective_categories_failures_and_identity() {
     xtream::get_xtream(src.clone(), true).await.unwrap();
     assert!(rows(id, 1).is_empty());
     server.requests.lock().unwrap().clear();
-    xtream::fetch_categories(id).await.unwrap();
+    let before = sql::get_source_categories(id).unwrap();
+    assert!(before.categories.iter().any(|c| c.stream_count == Some(1)));
+    assert_eq!(xtream::fetch_categories(id).await.unwrap(), before);
     assert!(
         server
             .requests
@@ -197,6 +199,42 @@ async fn selective_categories_failures_and_identity() {
     );
     sql::delete_source(id).unwrap();
     assert_eq!(sql::get_movie_position(channel).unwrap(), None);
+}
+
+#[tokio::test]
+async fn linked_playlist_leaves_no_named_download() {
+    let _guard = sql::test_lock_async().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/list", listener.local_addr().unwrap());
+    let src = source("linked-playlist", url, crate::source_type::M3U_LINK);
+    let id = src.id.unwrap();
+    let path =
+        std::path::Path::new(crate::utils::TEMP_PATH.get().unwrap()).join(format!("get-{id}.m3u"));
+    let server = tokio::spawn(async move {
+        for body in [
+            "#EXTM3U\n#EXTINF:-1,Live\nhttp://local/live/1.ts\n",
+            "invalid",
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    for success in [true, false] {
+        let stats = m3u::get_m3u8_from_link(src.clone(), !success)
+            .await
+            .unwrap();
+        assert_eq!(stats.success, success);
+        assert_eq!(rows(id, 0).len(), 1);
+        assert!(!path.exists());
+    }
+    server.await.unwrap();
+    sql::delete_source(id).unwrap();
 }
 
 #[test]

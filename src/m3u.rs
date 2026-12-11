@@ -1,6 +1,4 @@
-use std::io::Write;
-use std::path::PathBuf;
-use std::str::FromStr;
+use std::io::{Seek, Write};
 use std::sync::LazyLock;
 use std::{
     collections::HashMap,
@@ -15,7 +13,7 @@ use types::{Channel, Source};
 use crate::generated_proto::RefreshStats;
 use crate::utils;
 use crate::{
-    media_type, source_type, sql,
+    media_type, sql,
     types::{self, ChannelHttpHeaders},
     utils::get_user_agent_from_source,
 };
@@ -42,21 +40,21 @@ pub fn read_m3u8(mut source: Source, _wipe: bool) -> Result<RefreshStats> {
     source.id = Some(sql::do_tx(|tx| {
         sql::create_or_find_source_by_name(tx, &source)
     })?);
-    let result = import_file(&source);
+    let result = source
+        .url
+        .as_ref()
+        .context("no file path found")
+        .and_then(|path| File::open(path).context("Failed to open m3u8 file"))
+        .and_then(|file| import_file(&source, file));
     match result {
         Ok(stats) => Ok(stats),
         Err(e) => Ok(sql::failed_stats(&source, &e)),
     }
 }
 
-fn import_file(source: &Source) -> Result<RefreshStats> {
+fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
     let source_id = source.id.context("no source id")?;
-    let path = if source.source_type == source_type::M3U_LINK {
-        get_tmp_path(source_id)?
-    } else {
-        source.url.clone().context("no file path found")?
-    };
-    let reader = BufReader::new(File::open(path).context("Failed to open m3u8 file")?);
+    let reader = BufReader::new(file);
     let rules = sql::CategoryRules::load(source_id)?;
     // Entries per media type bucket (live, movies, series episodes).
     let mut entries: [Vec<(Channel, Option<ChannelHttpHeaders>, usize)>; 3] = Default::default();
@@ -193,6 +191,7 @@ fn import_file(source: &Source) -> Result<RefreshStats> {
                         .into_iter()
                         .map(|(name, count)| (name, None, Some(count)))
                         .collect::<Vec<_>>(),
+                    false,
                 )?;
             }
             sql::finish_type(&tx, source_id, mt)?;
@@ -212,11 +211,11 @@ fn import_file(source: &Source) -> Result<RefreshStats> {
     Ok(stats)
 }
 
-pub async fn get_m3u8_from_link(mut source: Source, wipe: bool) -> Result<RefreshStats> {
+pub async fn get_m3u8_from_link(mut source: Source, _wipe: bool) -> Result<RefreshStats> {
     source.id = Some(sql::do_tx(|tx| {
         sql::create_or_find_source_by_name(tx, &source)
     })?);
-    let result: Result<()> = async {
+    let result: Result<RefreshStats> = async {
         let client = reqwest::Client::builder()
             .user_agent(get_user_agent_from_source(&source)?)
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -228,7 +227,10 @@ pub async fn get_m3u8_from_link(mut source: Source, wipe: bool) -> Result<Refres
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.without_url())?;
-        let mut file = File::create(get_tmp_path(source.id.context("no source id")?)?)?;
+        // The playlist can contain credentials. Keep one anonymous file per refresh.
+        let dir = utils::TEMP_PATH.get().context("no temp path")?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::tempfile_in(dir)?;
         let mut size = 0;
         while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
             size += chunk.len();
@@ -237,22 +239,11 @@ pub async fn get_m3u8_from_link(mut source: Source, wipe: bool) -> Result<Refres
             }
             file.write_all(&chunk)?;
         }
-        Ok(())
+        file.rewind()?;
+        import_file(&source, file)
     }
     .await;
-    match result {
-        Ok(()) => read_m3u8(source, wipe),
-        Err(e) => Ok(sql::failed_stats(&source, &e)),
-    }
-}
-
-fn get_tmp_path(source_id: i64) -> Result<String> {
-    let mut path = PathBuf::from_str(utils::TEMP_PATH.get().context("no temp path")?)?;
-    if !path.exists() {
-        std::fs::create_dir_all(&path)?;
-    }
-    path.push(format!("get-{source_id}.m3u"));
-    Ok(path.to_string_lossy().to_string())
+    Ok(result.unwrap_or_else(|e| sql::failed_stats(&source, &e)))
 }
 
 fn extract_non_empty_capture(caps: Captures) -> Option<String> {

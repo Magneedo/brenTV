@@ -53,7 +53,8 @@ class _FullGuideState extends State<FullGuide> with WidgetsBindingObserver {
       _active = true,
       _foreground = true;
   bool _initial = true;
-  int _lastStart = 0;
+  final _sinceStart = Stopwatch();
+  Timer? _throttle;
   StreamSubscription<void>? _changes;
 
   @override
@@ -192,20 +193,27 @@ class _FullGuideState extends State<FullGuide> with WidgetsBindingObserver {
   }
 
   Future<void> _drain() async {
-    if (_busy || !_active || !mounted) return;
+    if (_busy || _throttle != null || !_active || !mounted) return;
     _busy = true;
     try {
       while (mounted && _active && _needed.isNotEmpty) {
-        final wait = 500 - (DateTime.now().millisecondsSinceEpoch - _lastStart);
-        if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
-        if (!mounted || !_active || _needed.isEmpty) break;
+        final wait = 500 - _sinceStart.elapsedMilliseconds;
+        if (_sinceStart.isRunning && wait > 0) {
+          _throttle = Timer(Duration(milliseconds: wait), () {
+            _throttle = null;
+            _drain();
+          });
+          return;
+        }
         final channel = _needed.removeAt(0);
         if (_data.containsKey(channel.id) || _errors.containsKey(channel.id)) {
           continue;
         }
         final generation = _scheduleGeneration;
         final from = _from;
-        _lastStart = DateTime.now().millisecondsSinceEpoch;
+        _sinceStart
+          ..reset()
+          ..start();
         try {
           final result = await NativeBridge.instance.getSchedule(
             channel.id!,
@@ -328,6 +336,7 @@ class _FullGuideState extends State<FullGuide> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _throttle?.cancel();
     MediaLibrary.instance.removeListener(_libraryChanged);
     WidgetsBinding.instance.removeObserver(this);
     _changes?.cancel();
