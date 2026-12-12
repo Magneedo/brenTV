@@ -46,13 +46,6 @@ jobs:
       - name: Resolve Flutter dependencies
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
-      # The default scanner cannot generate Flutter's Xcode configuration.
-      - name: Trace the unsigned Swift build
-        if: inputs.check_swift && env.SIGNING != 'true'
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        with:
-          languages: swift
-          build-mode: manual
       - name: Build unsigned device app
         if: env.SIGNING != 'true'
         working-directory: flutter
@@ -79,6 +72,23 @@ jobs:
           name: brentv-unsigned
           path: brentv-unsigned.ipa
           if-no-files-found: error
+      # The default scanner cannot generate Flutter's Xcode configuration, and
+      # the tracer does not follow Xcode started by Flutter. Trace a separate,
+      # clean xcodebuild using the configuration Flutter generated above.
+      - name: Trace Swift
+        if: inputs.check_swift && env.SIGNING != 'true'
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          languages: swift
+          build-mode: manual
+      - name: Build Swift for analysis
+        if: inputs.check_swift && env.SIGNING != 'true'
+        working-directory: flutter/ios
+        run: >-
+          xcodebuild build -workspace Runner.xcworkspace -scheme Runner
+          -configuration Release -destination generic/platform=iOS
+          -derivedDataPath "$RUNNER_TEMP/swift-analysis"
+          CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
       - name: Analyze Swift
         if: inputs.check_swift && env.SIGNING != 'true'
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
