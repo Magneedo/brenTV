@@ -5,6 +5,7 @@ use crate::generated_proto::ToggleFavorite;
 use anyhow::Ok;
 
 mod alt;
+mod autosync;
 mod c;
 mod download;
 mod epg;
@@ -958,6 +959,32 @@ pub extern "C" fn relay_close(task_id: u64, callback: FfiCallback, ptr: *const u
             anyhow::Ok(())
         },
     );
+}
+
+/// Reads or saves the automatic sync setup (`AutoSync`).
+#[unsafe(no_mangle)]
+pub extern "C" fn auto_sync_setup(task_id: u64, callback: FfiCallback, ptr: *const u8, len: usize) {
+    c::queue_async_with_message(
+        task_id,
+        callback,
+        ptr,
+        len,
+        |request: generated_proto::AutoSync| async move {
+            autosync::setup(request)
+                .await
+                .map(generated_proto::ffi_result::Data::AutoSync)
+        },
+    )
+}
+
+/// Syncs once when set up. Network and server problems come back in `error`.
+#[unsafe(no_mangle)]
+pub extern "C" fn auto_sync_run(task_id: u64, callback: FfiCallback) {
+    c::queue_async(task_id, callback, async move {
+        autosync::run()
+            .await
+            .map(generated_proto::ffi_result::Data::AutoSync)
+    })
 }
 
 #[unsafe(no_mangle)]

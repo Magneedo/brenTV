@@ -613,6 +613,27 @@ pub struct SyncFile {
     #[prost(uint32, tag = "5")]
     pub total: u32,
 }
+/// Automatic sync through a server that stores only an encrypted copy.
+/// update false reads the setup. update true saves server and code, or with
+/// an empty server turns sync off and forgets the code. new_code creates one.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AutoSync {
+    #[prost(bool, tag = "1")]
+    pub update: bool,
+    #[prost(string, tag = "2")]
+    pub server: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub code: ::prost::alloc::string::String,
+    #[prost(bool, tag = "4")]
+    pub new_code: bool,
+    #[prost(int64, tag = "5")]
+    pub last_sync: i64,
+    #[prost(string, optional, tag = "6")]
+    pub error: ::core::option::Option<::prost::alloc::string::String>,
+    /// The last run changed this device's favorites, History or positions.
+    #[prost(bool, tag = "7")]
+    pub changed: bool,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FfiResult {
     #[prost(bool, tag = "1")]
@@ -621,7 +642,7 @@ pub struct FfiResult {
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(
         oneof = "ffi_result::Data",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
     )]
     pub data: ::core::option::Option<ffi_result::Data>,
 }
@@ -667,6 +688,8 @@ pub mod ffi_result {
         RelayInfo(super::RelayInfo),
         #[prost(message, tag = "22")]
         SyncFile(super::SyncFile),
+        #[prost(message, tag = "23")]
+        AutoSync(super::AutoSync),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

@@ -53,6 +53,49 @@ in the existing style (ffigen needs libclang and regenerates the whole libc).
 | `relay_open` | `RelayRequest` | `RelayInfo`: the live stream's codecs plus the loopback port and token serving its bytes (`input.ts`) and the repackager's output folder |
 | `relay_close` | `StrMessage` (token) | — (provider connection closed, files refused) |
 | `get_stream_variants` | `StreamVariantsRequest` | `StreamVariantList` |
+| `sync_file` | `SyncFile` | `SyncFile`: an empty request exports a new file and number; a file and number preview, or with `apply` merge |
+| `auto_sync_setup` | `AutoSync` | `AutoSync` setup; `update` saves the server and number (`new_code` creates one), an empty setup turns sync off |
+| `auto_sync_run` | – | `AutoSync` after one sync; network and server problems are in `error`, `changed` when this device's activity changed |
+
+## Automatic sync
+
+`src/autosync.rs`. The server is any HTTPS folder that answers GET and PUT for
+`<folder>/<name>` (404 when there is no copy yet). `name` is the first 16 bytes of
+HMAC-SHA256(number, "brenTV mailbox v1") in hex. The copy is `brenTV-mailbox-1`,
+a 12-byte nonce and ChaCha20-Poly1305 output under HMAC-SHA256(number,
+"brenTV mailbox key v1"), with the header and name as associated data. Its JSON is
+the sync file's, padded with spaces to a multiple of 4 KiB. Catalog identities are
+the sync file's HMACs, so neither titles nor provider details reach the server.
+
+A run downloads the copy, merges it like a sync file, and uploads the union of
+the copy and this device's activity if that differs, keeping items this device
+can't match. Each device keeps its own favorite order. Simultaneous PUTs can
+overwrite one another. Sync the device with the missing change again, then sync
+the other devices. An unreadable copy stays in place and the app reports an
+error. The client refuses redirects and allows HTTP only on loopback for tests.
+
+Schema 8 dates favorite choices and movie position saves independently in Unix
+milliseconds. A later save can move playback backward. Exact ties favor an
+unfavorite or the larger position. Earlier files without position dates fall
+back to the watch time. History dates remain in seconds. Removing an item from
+History leaves its position intact. Both the library and shared copy keep
+the latest 36 History items. Favorites, saved positions and explicit removals
+survive that trim. During sync, keyed identities break watch-time ties
+consistently across devices. Dates over a day ahead are ignored.
+
+Only active items are read for an outgoing snapshot. When this device has
+all the incoming activity or has newer changes, it can upload without
+matching the whole catalog. The library remembers only a digest of unmatched
+incoming records. A change to those records, the server setup or the catalog
+invalidates the shortcut. Loading a series can therefore pick up earlier
+progress on the next sync.
+
+The server can observe the mailbox name, IP address, timing and padded size.
+Someone with the name can replace or delete the copy. Authentication detects
+changes to the ciphertext but cannot detect replay of an older valid copy.
+Keep the number private. To revoke a device, disable the old mailbox and pair
+the others with a new number. Turning off sync on one device only forgets its
+local setup.
 
 All upstream functions are unchanged apart from `Filters.page` (no longer
 truncated to 255 pages; offsets in i64) and the extra fields on `Source`,

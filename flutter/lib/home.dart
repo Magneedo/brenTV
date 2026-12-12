@@ -70,6 +70,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   final GlobalKey _filterHeader = GlobalKey();
   late final _guide = ProgrammeGuide(NativeBridge.instance.getNowNext);
   StreamSubscription<void>? _guideInvalidation;
+  StreamSubscription<void>? _activitySync;
   int _gridColumns = 1;
   double _rowHeight = 64;
   bool _foreground = true;
@@ -83,6 +84,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   MediaType? _allMediaType;
   bool _moving = false;
   int? _movedTo;
+
+  bool get _showsCatalog => const [
+    ViewType.all,
+    ViewType.categories,
+    ViewType.favorites,
+    ViewType.history,
+  ].contains(widget.home.filters.viewType);
 
   bool get _favoritesRoot =>
       widget.home.filters.viewType == ViewType.favorites &&
@@ -159,6 +167,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     _guideInvalidation = NativeBridge.instance.catalogChanges.listen(
       (_) => _reloadGuideSettings(),
     );
+    // A sync can add or remove rows after the first page was loaded.
+    // Refresh the list without invalidating the program guide cache.
+    _activitySync = NativeBridge.instance.syncedActivity.listen((_) {
+      if (settings != null && _showsCatalog) {
+        unawaited(load(preservePages: true));
+      }
+    });
     _scrollController.addListener(_scrollListener);
     _searchFocusNode.onKey = _handleSearchRawKey;
     _keywordsFocusNode.onKeyEvent = _handleKeywordsKeyEvent;
@@ -178,14 +193,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       widget.home.filters.sort = settings!.defaultSort;
     }
     setState(() {});
-    if ([
-      ViewType.all,
-      ViewType.categories,
-      ViewType.favorites,
-      ViewType.history,
-    ].contains(widget.home.filters.viewType)) {
-      await load();
-    }
+    if (_showsCatalog) await load();
     if (!mounted) return;
     if (channels.any(
       (c) => c.mediaType == MediaType.movie || c.mediaType == MediaType.serie,
@@ -249,7 +257,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             widget.home.filters.sort = SortType.values[sort];
           });
           Navigator.of(context).pop();
-          load(false);
+          load();
         },
       ),
     );
@@ -291,14 +299,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> load([bool more = false]) async {
+  Future<void> load({bool more = false, bool preservePages = false}) async {
     if (!mounted || (more && (isLoading || reachedMax || channels.isEmpty))) {
       return;
     }
     final generation = more ? _loadGeneration : ++_loadGeneration;
-    if (!more) _guide.setVisible([]);
+    if (!more && !preservePages) _guide.setVisible([]);
     setState(() => isLoading = true);
     final page = more ? widget.home.filters.page + 1 : 1;
+    final lastPage = preservePages ? widget.home.filters.page : page;
     final f = widget.home.filters;
     final allMediaType = _allRoot ? _allMediaType : null;
     final request = Filters(
@@ -319,13 +328,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       favoriteGroups: _favoritesRoot && f.favoriteGroups,
     );
     final response = await Error.tryAsyncNoLoading(() async {
-      final result = await NativeBridge.instance.getChannels(request);
-      if (!mounted || generation != _loadGeneration) return;
-      setState(() {
-        channels = more ? [...channels, ...result] : result;
-        widget.home.filters.page = page;
-        reachedMax = result.length < pageSize;
-      });
+      // Keep the old grid and scroll extent until all visible pages are ready.
+      final result = <Channel>[];
+      while (true) {
+        final batch = await NativeBridge.instance.getChannels(request);
+        if (!mounted || generation != _loadGeneration) return;
+        result.addAll(batch);
+        final end = batch.length < pageSize;
+        if (end || request.page >= lastPage) {
+          setState(() {
+            channels = more ? [...channels, ...result] : result;
+            widget.home.filters.page = request.page;
+            reachedMax = end;
+          });
+          break;
+        }
+        request.page++;
+      }
     }, context);
     if (!mounted || generation != _loadGeneration) return;
     setState(() => isLoading = false);
@@ -388,6 +407,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _guideInvalidation?.cancel();
+    _activitySync?.cancel();
     _guide.dispose();
     searchController.dispose();
     _scrollController.dispose();
@@ -409,7 +429,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
     final position = _scrollController.position;
     if (position.extentAfter < position.viewportDimension * 0.25) {
-      load(true);
+      load(more: true);
     }
   }
 
@@ -711,7 +731,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                   return;
                                 }
                                 widget.home.filters.query = query;
-                                load(false);
+                                load();
                               }
 
                               final delay = settings?.searchDelayMs ?? 0;
@@ -885,7 +905,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                                     .home
                                                     .filters
                                                     .useKeywords;
-                                            load(false);
+                                            load();
                                           },
                                           icon: Icon(
                                             widget.home.filters.useKeywords

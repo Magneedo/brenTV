@@ -2384,6 +2384,42 @@ class RustLibBindings {
         void Function(int, FfiCallback, ffi.Pointer<ffi.Uint8>, int)
       >();
 
+  void auto_sync_setup(
+    int task_id,
+    FfiCallback callback,
+    ffi.Pointer<ffi.Uint8> ptr,
+    int len,
+  ) {
+    return _auto_sync_setup(task_id, callback, ptr, len);
+  }
+
+  late final _auto_sync_setupPtr =
+      _lookup<
+        ffi.NativeFunction<
+          ffi.Void Function(
+            ffi.Uint64,
+            FfiCallback,
+            ffi.Pointer<ffi.Uint8>,
+            ffi.Size,
+          )
+        >
+      >('auto_sync_setup');
+  late final _auto_sync_setup = _auto_sync_setupPtr
+      .asFunction<
+        void Function(int, FfiCallback, ffi.Pointer<ffi.Uint8>, int)
+      >();
+
+  void auto_sync_run(int task_id, FfiCallback callback) {
+    return _auto_sync_run(task_id, callback);
+  }
+
+  late final _auto_sync_runPtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Uint64, FfiCallback)>>(
+        'auto_sync_run',
+      );
+  late final _auto_sync_run = _auto_sync_runPtr
+      .asFunction<void Function(int, FfiCallback)>();
+
   void get_movie_position(
     int task_id,
     FfiCallback callback,

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'auto_sync.dart';
 import 'library/media_library.dart';
 import 'library/download_ui.dart';
 import 'dart:developer' as developer;
@@ -78,6 +80,7 @@ Future<void> main() async {
         ? (await getApplicationDocumentsDirectory()).path
         : null,
   );
+  unawaited(AutoSyncRunner.instance.start());
   final hasSources = await nb.NativeBridge.instance.hasSources();
   final settings = await nb.NativeBridge.instance.getSettings();
   final hasTouchScreen = await Utils.hasTouchScreen();

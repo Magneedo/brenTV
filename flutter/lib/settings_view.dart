@@ -789,7 +789,7 @@ class _SettingsState extends State<SettingsView> {
               ListTile(
                 title: const Text('Sync with another device'),
                 subtitle: const Text(
-                  'Transfer an encrypted file without an account',
+                  'Automatically through your server, or with an encrypted file. No account.',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.of(context).push(

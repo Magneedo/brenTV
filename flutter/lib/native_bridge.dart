@@ -26,6 +26,14 @@ class NativeBridge {
   final Map<int, Completer<pb.FFIResult>> _pendingRequests = {};
   Future<void>? _settingsWrites;
   final _catalogChanges = StreamController<void>.broadcast();
+  final _syncedActivity = StreamController<void>.broadcast();
+  Stream<void> get syncedActivity => _syncedActivity.stream;
+
+  /// Told after favorites, History or a saved movie position change, with
+  /// how long to wait for related changes before automatic sync runs.
+  void Function(Duration settle)? onActivity;
+  void _activity([Duration settle = const Duration(seconds: 3)]) =>
+      onActivity?.call(settle);
   Stream<void> get catalogChanges => _catalogChanges.stream;
   void _catalogChanged() {
     if (!_catalogChanges.isClosed) _catalogChanges.add(null);
@@ -324,6 +332,7 @@ class NativeBridge {
         _bindings.favorite(id, cb, ptr, len);
       },
     );
+    _activity();
   }
 
   /// Marks a category as favourite (shown first and on the Favorites page).
@@ -334,6 +343,7 @@ class NativeBridge {
         _bindings.favorite_group(id, cb, ptr, len);
       },
     );
+    _activity();
   }
 
   /// Swaps two favorites' places in Favorites (and F1–F9) order.
@@ -408,14 +418,37 @@ class NativeBridge {
       request,
       (id, ptr, len, cb) => _bindings.sync_file(id, cb, ptr, len),
     );
-    if (request.apply) _catalogChanged();
+    if (request.apply && !_disposed) {
+      _syncedActivity.add(null);
+      _activity();
+    }
     return reply.syncFile;
+  }
+
+  /// Reads the automatic sync setup, or saves it when `update` is set.
+  Future<pb.AutoSync> autoSyncSetup(pb.AutoSync request) async {
+    final reply = await _executeWithMsg(
+      request,
+      (id, ptr, len, cb) => _bindings.auto_sync_setup(id, cb, ptr, len),
+    );
+    return reply.autoSync;
+  }
+
+  /// Syncs once if set up. Server problems come back in `error`.
+  Future<pb.AutoSync> autoSyncRun() async {
+    await _positionWrite;
+    final reply = await _executeAsync(
+      (id, cb) => _bindings.auto_sync_run(id, cb),
+    );
+    if (reply.autoSync.changed && !_disposed) _syncedActivity.add(null);
+    return reply.autoSync;
   }
 
   Future<void> addLastWatched(int id) async {
     await _executeWithMsg(pb.IdMessage(value: Int64(id)), (id, ptr, len, cb) {
       _bindings.add_last_watched(id, cb, ptr, len);
     });
+    _activity();
   }
 
   // Order checkpoints and the final close write, even when SQLite is busy.
@@ -438,10 +471,22 @@ class NativeBridge {
       _checkpointSeconds = 0;
     }
     if ((position - _checkpointSeconds).abs() < 10) return;
-    unawaited(setMoviePosition(id, position).catchError((_) {}));
+    unawaited(_queuePosition(id, position).catchError((_) {}));
   }
 
+  /// Saves where playback stopped. Checkpoints during playback don't sync.
   Future<void> setMoviePosition(int channelId, int position) {
+    final write = _queuePosition(channelId, position);
+    unawaited(
+      write.then(
+        (_) => _activity(const Duration(seconds: 1)),
+        onError: (Object _) {},
+      ),
+    );
+    return write;
+  }
+
+  Future<void> _queuePosition(int channelId, int position) {
     _checkpointId = channelId;
     _checkpointSeconds = position;
     final write = _positionWrite.then(
@@ -506,12 +551,14 @@ class NativeBridge {
     await _executeWithMsg(pb.IdMessage(value: Int64(id)), (id, ptr, len, cb) {
       _bindings.remove_last_watched(id, cb, ptr, len);
     });
+    _activity();
   }
 
   Future<void> clearHistory() async {
     await _executeAsync((id, cb) {
       _bindings.clear_history(id, cb);
     });
+    _activity();
   }
 
   /// Refreshes every enabled source; failed sources carry `error`.
@@ -675,6 +722,7 @@ class NativeBridge {
     if (_disposed) return;
     _disposed = true;
     unawaited(_catalogChanges.close());
+    unawaited(_syncedActivity.close());
     for (final completer in _pendingRequests.values) {
       if (!completer.isCompleted) {
         completer.completeError(StateError("NativeBridge was disposed."));

@@ -1837,6 +1837,30 @@ final $typed_data.Uint8List syncFileDescriptor = $convert.base64Decode(
     'USFAoFYXBwbHkYAyABKAhSBWFwcGx5EhgKB21hdGNoZWQYBCABKA1SB21hdGNoZWQSFAoFdG90'
     'YWwYBSABKA1SBXRvdGFs');
 
+@$core.Deprecated('Use autoSyncDescriptor instead')
+const AutoSync$json = {
+  '1': 'AutoSync',
+  '2': [
+    {'1': 'update', '3': 1, '4': 1, '5': 8, '10': 'update'},
+    {'1': 'server', '3': 2, '4': 1, '5': 9, '10': 'server'},
+    {'1': 'code', '3': 3, '4': 1, '5': 9, '10': 'code'},
+    {'1': 'new_code', '3': 4, '4': 1, '5': 8, '10': 'newCode'},
+    {'1': 'last_sync', '3': 5, '4': 1, '5': 3, '10': 'lastSync'},
+    {'1': 'error', '3': 6, '4': 1, '5': 9, '9': 0, '10': 'error', '17': true},
+    {'1': 'changed', '3': 7, '4': 1, '5': 8, '10': 'changed'},
+  ],
+  '8': [
+    {'1': '_error'},
+  ],
+};
+
+/// Descriptor for `AutoSync`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List autoSyncDescriptor = $convert.base64Decode(
+    'CghBdXRvU3luYxIWCgZ1cGRhdGUYASABKAhSBnVwZGF0ZRIWCgZzZXJ2ZXIYAiABKAlSBnNlcn'
+    'ZlchISCgRjb2RlGAMgASgJUgRjb2RlEhkKCG5ld19jb2RlGAQgASgIUgduZXdDb2RlEhsKCWxh'
+    'c3Rfc3luYxgFIAEoA1IIbGFzdFN5bmMSGQoFZXJyb3IYBiABKAlIAFIFZXJyb3KIAQESGAoHY2'
+    'hhbmdlZBgHIAEoCFIHY2hhbmdlZEIICgZfZXJyb3I=');
+
 @$core.Deprecated('Use fFIResultDescriptor instead')
 const FFIResult$json = {
   '1': 'FFIResult',
@@ -2022,6 +2046,15 @@ const FFIResult$json = {
       '9': 0,
       '10': 'syncFile'
     },
+    {
+      '1': 'auto_sync',
+      '3': 23,
+      '4': 1,
+      '5': 11,
+      '6': '.generated_proto.AutoSync',
+      '9': 0,
+      '10': 'autoSync'
+    },
   ],
   '8': [
     {'1': 'data'},
@@ -2055,5 +2088,6 @@ final $typed_data.Uint8List fFIResultDescriptor = $convert.base64Decode(
     '5JZE1lc3NhZ2VIAFIJZGlza1NwYWNlEkoKD2Rvd25sb2FkX3N0YXR1cxgUIAEoCzIfLmdlbmVy'
     'YXRlZF9wcm90by5Eb3dubG9hZFN0YXR1c0gAUg5kb3dubG9hZFN0YXR1cxI7CgpyZWxheV9pbm'
     'ZvGBUgASgLMhouZ2VuZXJhdGVkX3Byb3RvLlJlbGF5SW5mb0gAUglyZWxheUluZm8SOAoJc3lu'
-    'Y19maWxlGBYgASgLMhkuZ2VuZXJhdGVkX3Byb3RvLlN5bmNGaWxlSABSCHN5bmNGaWxlQgYKBG'
-    'RhdGFCEAoOX2Vycm9yX21lc3NhZ2U=');
+    'Y19maWxlGBYgASgLMhkuZ2VuZXJhdGVkX3Byb3RvLlN5bmNGaWxlSABSCHN5bmNGaWxlEjgKCW'
+    'F1dG9fc3luYxgXIAEoCzIZLmdlbmVyYXRlZF9wcm90by5BdXRvU3luY0gAUghhdXRvU3luY0IG'
+    'CgRkYXRhQhAKDl9lcnJvcl9tZXNzYWdl');

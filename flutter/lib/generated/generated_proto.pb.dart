@@ -4351,6 +4351,136 @@ class SyncFile extends $pb.GeneratedMessage {
   void clearTotal() => $_clearField(5);
 }
 
+/// Automatic sync through a server that stores only an encrypted copy.
+/// update false reads the setup. update true saves server and code, or with
+/// an empty server turns sync off and forgets the code. new_code creates one.
+class AutoSync extends $pb.GeneratedMessage {
+  factory AutoSync({
+    $core.bool? update,
+    $core.String? server,
+    $core.String? code,
+    $core.bool? newCode,
+    $fixnum.Int64? lastSync,
+    $core.String? error,
+    $core.bool? changed,
+  }) {
+    final result = create();
+    if (update != null) result.update = update;
+    if (server != null) result.server = server;
+    if (code != null) result.code = code;
+    if (newCode != null) result.newCode = newCode;
+    if (lastSync != null) result.lastSync = lastSync;
+    if (error != null) result.error = error;
+    if (changed != null) result.changed = changed;
+    return result;
+  }
+
+  AutoSync._();
+
+  factory AutoSync.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory AutoSync.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'AutoSync',
+      package:
+          const $pb.PackageName(_omitMessageNames ? '' : 'generated_proto'),
+      createEmptyInstance: create)
+    ..aOB(1, _omitFieldNames ? '' : 'update')
+    ..aOS(2, _omitFieldNames ? '' : 'server')
+    ..aOS(3, _omitFieldNames ? '' : 'code')
+    ..aOB(4, _omitFieldNames ? '' : 'newCode')
+    ..aInt64(5, _omitFieldNames ? '' : 'lastSync')
+    ..aOS(6, _omitFieldNames ? '' : 'error')
+    ..aOB(7, _omitFieldNames ? '' : 'changed')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AutoSync clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AutoSync copyWith(void Function(AutoSync) updates) =>
+      super.copyWith((message) => updates(message as AutoSync)) as AutoSync;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static AutoSync create() => AutoSync._();
+  @$core.override
+  AutoSync createEmptyInstance() => create();
+  @$core.pragma('dart2js:noInline')
+  static AutoSync getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<AutoSync>(create);
+  static AutoSync? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.bool get update => $_getBF(0);
+  @$pb.TagNumber(1)
+  set update($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasUpdate() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearUpdate() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get server => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set server($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasServer() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearServer() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get code => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set code($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasCode() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearCode() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.bool get newCode => $_getBF(3);
+  @$pb.TagNumber(4)
+  set newCode($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasNewCode() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearNewCode() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get lastSync => $_getI64(4);
+  @$pb.TagNumber(5)
+  set lastSync($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasLastSync() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearLastSync() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $core.String get error => $_getSZ(5);
+  @$pb.TagNumber(6)
+  set error($core.String value) => $_setString(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasError() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearError() => $_clearField(6);
+
+  /// The last run changed this device's favorites, History or positions.
+  @$pb.TagNumber(7)
+  $core.bool get changed => $_getBF(6);
+  @$pb.TagNumber(7)
+  set changed($core.bool value) => $_setBool(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasChanged() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearChanged() => $_clearField(7);
+}
+
 enum FFIResult_Data {
   settings,
   source,
@@ -4371,6 +4501,7 @@ enum FFIResult_Data {
   downloadStatus,
   relayInfo,
   syncFile,
+  autoSync,
   notSet
 }
 
@@ -4397,6 +4528,7 @@ class FFIResult extends $pb.GeneratedMessage {
     DownloadStatus? downloadStatus,
     RelayInfo? relayInfo,
     SyncFile? syncFile,
+    AutoSync? autoSync,
   }) {
     final result = create();
     if (success != null) result.success = success;
@@ -4421,6 +4553,7 @@ class FFIResult extends $pb.GeneratedMessage {
     if (downloadStatus != null) result.downloadStatus = downloadStatus;
     if (relayInfo != null) result.relayInfo = relayInfo;
     if (syncFile != null) result.syncFile = syncFile;
+    if (autoSync != null) result.autoSync = autoSync;
     return result;
   }
 
@@ -4453,6 +4586,7 @@ class FFIResult extends $pb.GeneratedMessage {
     20: FFIResult_Data.downloadStatus,
     21: FFIResult_Data.relayInfo,
     22: FFIResult_Data.syncFile,
+    23: FFIResult_Data.autoSync,
     0: FFIResult_Data.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -4460,8 +4594,28 @@ class FFIResult extends $pb.GeneratedMessage {
       package:
           const $pb.PackageName(_omitMessageNames ? '' : 'generated_proto'),
       createEmptyInstance: create)
-    ..oo(0,
-        [3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
+    ..oo(0, [
+      3,
+      4,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23
+    ])
     ..aOB(1, _omitFieldNames ? '' : 'success')
     ..aOS(2, _omitFieldNames ? '' : 'errorMessage')
     ..aOM<Settings>(3, _omitFieldNames ? '' : 'settings',
@@ -4502,6 +4656,8 @@ class FFIResult extends $pb.GeneratedMessage {
         subBuilder: RelayInfo.create)
     ..aOM<SyncFile>(22, _omitFieldNames ? '' : 'syncFile',
         subBuilder: SyncFile.create)
+    ..aOM<AutoSync>(23, _omitFieldNames ? '' : 'autoSync',
+        subBuilder: AutoSync.create)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -4541,6 +4697,7 @@ class FFIResult extends $pb.GeneratedMessage {
   @$pb.TagNumber(20)
   @$pb.TagNumber(21)
   @$pb.TagNumber(22)
+  @$pb.TagNumber(23)
   FFIResult_Data whichData() => _FFIResult_DataByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(3)
   @$pb.TagNumber(4)
@@ -4561,6 +4718,7 @@ class FFIResult extends $pb.GeneratedMessage {
   @$pb.TagNumber(20)
   @$pb.TagNumber(21)
   @$pb.TagNumber(22)
+  @$pb.TagNumber(23)
   void clearData() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -4790,6 +4948,17 @@ class FFIResult extends $pb.GeneratedMessage {
   void clearSyncFile() => $_clearField(22);
   @$pb.TagNumber(22)
   SyncFile ensureSyncFile() => $_ensure(20);
+
+  @$pb.TagNumber(23)
+  AutoSync get autoSync => $_getN(21);
+  @$pb.TagNumber(23)
+  set autoSync(AutoSync value) => $_setField(23, value);
+  @$pb.TagNumber(23)
+  $core.bool hasAutoSync() => $_has(21);
+  @$pb.TagNumber(23)
+  void clearAutoSync() => $_clearField(23);
+  @$pb.TagNumber(23)
+  AutoSync ensureAutoSync() => $_ensure(21);
 }
 
 const $core.bool _omitFieldNames =

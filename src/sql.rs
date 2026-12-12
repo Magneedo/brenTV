@@ -17,6 +17,8 @@ use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use rusqlite_migration::{M, Migrations};
 
 const PAGE_SIZE: u8 = 36;
+pub(crate) const SYNC_UNMATCHED: &str = "autoSyncUnmatched";
+pub(crate) const HISTORY_LIMIT: usize = 36;
 pub const DB_NAME: &str = "db_rust.sqlite";
 pub const LAST_SEEN_VERSION_KEY: &str = "last_seen_version";
 pub static DB_PATH_OVERRIDE: OnceLock<String> = OnceLock::new();
@@ -211,6 +213,14 @@ ALTER TABLE sources ADD COLUMN epg_url TEXT;"),
         // favorite holds the user's order (1, 2, …); 0 means not a favorite.
         M::up("DROP INDEX channels_favorites;
 CREATE INDEX channels_favorites ON channels(favorite) WHERE favorite > 0;"),
+        // Favorite choices and position saves have independent millisecond
+        // clocks. History keeps the original last_watched unit (seconds).
+        M::up("ALTER TABLE channels ADD COLUMN favorite_at INTEGER;
+ALTER TABLE groups ADD COLUMN favorite_at INTEGER;
+ALTER TABLE channels ADD COLUMN unwatched_at INTEGER;
+ALTER TABLE movie_positions ADD COLUMN updated_at INTEGER;
+CREATE INDEX channels_activity ON channels(id) WHERE favorite>0 OR last_watched IS NOT NULL
+    OR favorite_at IS NOT NULL OR unwatched_at IS NOT NULL;"),
     ])
 }
 
@@ -441,7 +451,7 @@ pub fn get_settings() -> Result<HashMap<String, String>> {
     // A failed read must not look like an empty table: the next save would
     // write every default over the user's settings.
     let rows = sql
-        .prepare("SELECT key, value FROM Settings")?
+        .prepare("SELECT key, value FROM Settings WHERE key NOT GLOB 'autoSync*'")?
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })?
@@ -726,7 +736,11 @@ pub fn search_group(filters: Filters) -> Result<Vec<Channel>> {
     if filters.favorite_groups {
         sql_query += "\nAND favorite > 0";
     }
-    // Favourite categories first, then the chosen order.
+    // Empty categories kept only to remember a removal stay out of the list.
+    if !filters.favorite_groups {
+        sql_query += " AND (favorite>0 OR hidden=1 OR favorite_at IS NULL OR EXISTS (SELECT 1 FROM channels WHERE group_id=groups.id))";
+    }
+    // Favorite categories first, then the chosen order.
     sql_query += match filters.sort {
         sort_type::ALPHABETICAL_ASC => "\nORDER BY favorite = 0, name ASC",
         sort_type::ALPHABETICAL_DESC => "\nORDER BY favorite = 0, name DESC",
@@ -813,7 +827,7 @@ pub fn delete_source(id: i64) -> Result<()> {
         if tx.execute("DELETE FROM sources WHERE id = ?", [id])? != 1 {
             return Err(anyhow!("No sources were deleted"));
         }
-        Ok(())
+        invalidate_matches(tx)
     })
 }
 
@@ -846,9 +860,11 @@ fn set_favorite(table: &str, id: i64, favorite: bool) -> Result<()> {
     get_conn()?.execute(
         &format!(
             "UPDATE {table} SET favorite = CASE WHEN NOT ?1 THEN 0 WHEN favorite > 0 THEN favorite
-            ELSE (SELECT COALESCE(MAX(favorite), 0) + 1 FROM {table}) END WHERE id = ?2"
+            ELSE (SELECT COALESCE(MAX(favorite), 0) + 1 FROM {table}) END,
+            favorite_at = CASE WHEN favorite_at BETWEEN ?3 AND ?3+86400000
+                               THEN favorite_at+1 ELSE ?3 END WHERE id = ?2"
         ),
-        params![favorite, id],
+        params![favorite, id, chrono::Utc::now().timestamp_millis()],
     )?;
     Ok(())
 }
@@ -957,62 +973,77 @@ where
 }
 
 pub fn update_source(source: Source) -> Result<()> {
-    let sql = get_conn()?;
-    sql.execute(
-        r#"
+    do_tx(|tx| {
+        tx.execute(
+            r#"
         UPDATE sources
         SET username = ?, password = ?, url = ?, user_agent = ?, stream_user_agent = ?,
             import_live = ?, import_movies = ?, import_series = ?, epg_url = ?
         WHERE id = ?"#,
-        params![
-            source.username,
-            source.password,
-            source.url,
-            source.user_agent,
-            source.stream_user_agent,
-            source.import_live,
-            source.import_movies,
-            source.import_series,
-            source.epg_url,
-            source.id
-        ],
-    )?;
+            params![
+                source.username,
+                source.password,
+                source.url,
+                source.user_agent,
+                source.stream_user_agent,
+                source.import_live,
+                source.import_movies,
+                source.import_series,
+                source.epg_url,
+                source.id
+            ],
+        )?;
+        invalidate_matches(tx)
+    })
+}
+
+// Playback trims at most one extra row. During a merge, two devices
+// can have different SQLite IDs for the same titles, so break ties using
+// the same keyed identities as the shared copy.
+pub(crate) fn trim_history(tx: &Transaction, keys: &HashMap<i64, String>) -> Result<()> {
+    let mut recent = tx
+        .prepare_cached(
+            "SELECT id,last_watched FROM channels WHERE last_watched IS NOT NULL
+         ORDER BY last_watched DESC,id",
+        )?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if recent.len() <= HISTORY_LIMIT {
+        return Ok(());
+    }
+    if !keys.is_empty() {
+        recent
+            .sort_unstable_by_key(|(id, watched)| (std::cmp::Reverse(*watched), keys.get(id), *id));
+    }
+    let mut trim = tx.prepare_cached("UPDATE channels SET last_watched=NULL WHERE id=?")?;
+    for (id, _) in recent.into_iter().skip(HISTORY_LIMIT) {
+        trim.execute([id])?;
+    }
     Ok(())
 }
 
 pub fn add_last_watched(id: i64) -> Result<()> {
-    let sql = get_conn()?;
-    sql.execute(
-        r#"
-          UPDATE channels
-          SET last_watched = strftime('%s', 'now')
-          WHERE id = ?
-        "#,
-        params![id],
-    )?;
-    sql.execute(
-        r#"
-		  UPDATE channels
-          SET last_watched = NULL
-          WHERE last_watched IS NOT NULL
-		  AND id NOT IN (
-				SELECT id
-				FROM channels
-				WHERE last_watched IS NOT NULL
-				ORDER BY last_watched DESC
-				LIMIT 36
-		  )
-        "#,
-        params![],
-    )?;
-    Ok(())
+    do_tx(|tx| {
+        tx.execute(
+            "UPDATE channels
+             SET last_watched = CASE WHEN unwatched_at BETWEEN unixepoch() AND unixepoch()+86400
+                                     THEN unwatched_at+1 ELSE unixepoch() END,
+                 unwatched_at = CASE WHEN unwatched_at <= unixepoch()+86400 THEN unwatched_at END
+             WHERE id = ?",
+            [id],
+        )?;
+        trim_history(tx, &HashMap::new())
+    })
 }
 
 /// Removes one channel from History.
 pub fn remove_last_watched(id: i64) -> Result<()> {
     let sql = get_conn()?;
     sql.execute(
-        "UPDATE channels SET last_watched = NULL WHERE id = ?",
+        "UPDATE channels SET last_watched = NULL, unwatched_at = CASE
+            WHEN last_watched BETWEEN unixepoch() AND unixepoch()+86400 THEN last_watched
+            ELSE unixepoch() END
+         WHERE id = ? AND last_watched IS NOT NULL",
         params![id],
     )?;
     Ok(())
@@ -1023,7 +1054,9 @@ pub fn clear_history() -> Result<()> {
     sql.execute(
         r#"
           UPDATE channels
-          SET last_watched = NULL
+          SET last_watched = NULL, unwatched_at = CASE
+            WHEN last_watched BETWEEN unixepoch() AND unixepoch()+86400 THEN last_watched
+            ELSE unixepoch() END
           WHERE last_watched IS NOT NULL
         "#,
         params![],
@@ -1044,11 +1077,17 @@ pub fn set_movie_position(channel_id: i64, movie_position: i64) -> Result<()> {
     let sql = get_conn()?;
     sql.execute(
         r#"
-        INSERT INTO movie_positions (channel_id, position)
-        VALUES (?, ?)
-        ON CONFLICT(channel_id) DO UPDATE SET position = excluded.position
+        INSERT INTO movie_positions (channel_id, position, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(channel_id) DO UPDATE SET position = excluded.position,
+            updated_at = CASE WHEN updated_at BETWEEN ?3 AND ?3+86400000
+                              THEN updated_at+1 ELSE ?3 END
         "#,
-        params![channel_id, movie_position],
+        params![
+            channel_id,
+            movie_position,
+            chrono::Utc::now().timestamp_millis()
+        ],
     )?;
     Ok(())
 }
@@ -1173,6 +1212,13 @@ pub fn set_source_categories(msg: crate::generated_proto::SetCategories) -> Resu
     })
 }
 
+#[cfg(test)]
+pub(crate) fn memory_db() -> rusqlite::Connection {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    migrations().to_latest(&mut db).unwrap();
+    db
+}
+
 /// Tests: one migrated database (and temp dir) per test process.
 #[cfg(test)]
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1250,7 +1296,14 @@ pub fn sync_categories(
     Ok(())
 }
 
+fn invalidate_matches(tx: &Transaction) -> Result<()> {
+    tx.execute("DELETE FROM settings WHERE key=?", [SYNC_UNMATCHED])?;
+    Ok(())
+}
+
 pub fn begin_refresh(tx: &Transaction) -> Result<()> {
+    // The same transaction covers M3U, Xtream and lazy episode imports.
+    invalidate_matches(tx)?;
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS refresh_seen(id INTEGER PRIMARY KEY); DELETE FROM refresh_seen;")?;
     Ok(())
 }
@@ -1320,8 +1373,38 @@ pub fn finish_type(tx: &Transaction, source: i64, mt: u8) -> Result<()> {
         |row| row.get(0),
     )?;
     if legacy {
-        tx.execute("UPDATE channels AS c SET favorite=MAX(favorite, COALESCE((SELECT MAX(favorite) FROM channels d WHERE d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name AND d.ext_key IS NULL AND d.series_id IS NULL),0)), last_watched=(SELECT MAX(v) FROM (SELECT c.last_watched AS v UNION ALL SELECT last_watched FROM channels d WHERE d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name AND d.ext_key IS NULL AND d.series_id IS NULL)) WHERE c.source_id=? AND c.media_type=? AND c.id IN (SELECT id FROM refresh_seen) AND EXISTS (SELECT 1 FROM channels d WHERE d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name AND d.ext_key IS NULL AND d.series_id IS NULL)", params![source,mt])?;
-        tx.execute("INSERT OR IGNORE INTO movie_positions(channel_id,position) SELECT c.id, MAX(p.position) FROM channels c JOIN channels d ON d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name JOIN movie_positions p ON p.channel_id=d.id WHERE c.source_id=? AND c.media_type=? AND c.id IN (SELECT id FROM refresh_seen) AND d.ext_key IS NULL AND d.series_id IS NULL GROUP BY c.id", params![source,mt])?;
+        // Include the adopted row in each comparison, so an older duplicate
+        // cannot undo a removal or replace a more recent rewind.
+        tx.execute(
+            "WITH candidates AS (
+                SELECT c.id, COALESCE(d.favorite,0) AS fav, d.favorite_at,
+                    MAX(d.last_watched) OVER (PARTITION BY c.id) AS watched,
+                    MAX(d.unwatched_at) OVER (PARTITION BY c.id) AS removed,
+                    ROW_NUMBER() OVER (PARTITION BY c.id ORDER BY d.favorite_at DESC,
+                        (d.favorite_at IS NOT NULL AND COALESCE(d.favorite,0)=0) DESC,
+                        d.favorite DESC) AS choice
+                FROM channels c JOIN channels d
+                  ON d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name
+                WHERE c.source_id=? AND c.media_type=? AND c.id IN (SELECT id FROM refresh_seen)
+                  AND (d.id=c.id OR (d.ext_key IS NULL AND d.series_id IS NULL)))
+             UPDATE channels AS c SET favorite=x.fav, favorite_at=x.favorite_at,
+                 last_watched=CASE WHEN x.removed IS NULL OR x.watched>x.removed THEN x.watched END,
+                 unwatched_at=x.removed
+             FROM candidates x WHERE c.id=x.id AND x.choice=1",
+            params![source, mt],
+        )?;
+        tx.execute(
+            "INSERT INTO movie_positions(channel_id,position,updated_at)
+             SELECT c.id,p.position,p.updated_at FROM channels c
+             JOIN channels d ON d.source_id=c.source_id AND d.media_type=c.media_type AND d.name=c.name
+             JOIN movie_positions p ON p.channel_id=d.id
+             WHERE c.source_id=? AND c.media_type=? AND c.id IN (SELECT id FROM refresh_seen)
+               AND d.ext_key IS NULL AND d.series_id IS NULL
+             ON CONFLICT(channel_id) DO UPDATE SET position=excluded.position, updated_at=excluded.updated_at
+             WHERE (COALESCE(excluded.updated_at,0),excluded.position) >
+                   (COALESCE(movie_positions.updated_at,0),movie_positions.position)",
+             params![source,mt],
+        )?;
     }
     tx.execute("DELETE FROM channels WHERE source_id=? AND media_type=? AND series_id IS NULL AND id NOT IN (SELECT id FROM refresh_seen)", params![source,mt])?;
     if mt == media_type::SERIE {
@@ -1335,9 +1418,9 @@ pub fn finish_type(tx: &Transaction, source: i64, mt: u8) -> Result<()> {
 }
 
 pub fn finish_refresh(tx: &Transaction, source: i64) -> Result<()> {
-    // Favourite categories stay even while empty, so the star survives a
-    // provider briefly dropping them.
-    tx.execute("DELETE FROM groups WHERE source_id=? AND favorite=0 AND hidden=0 AND NOT EXISTS (SELECT 1 FROM channels WHERE group_id=groups.id)", [source])?;
+    // Keep dated removals too. Otherwise an old sync could restore the
+    // star when the provider lists this category again.
+    tx.execute("DELETE FROM groups WHERE source_id=? AND favorite=0 AND favorite_at IS NULL AND hidden=0 AND NOT EXISTS (SELECT 1 FROM channels WHERE group_id=groups.id)", [source])?;
     for table in ["movie_positions", "channel_http_headers"] {
         tx.execute(&format!("DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM channels WHERE id={table}.channel_id)"), [])?;
     }

@@ -358,6 +358,20 @@ message SyncFile {
   uint32 total = 5;
 }
 
+// Automatic sync through a server that stores only an encrypted copy.
+// update false reads the setup. update true saves server and code, or with
+// an empty server turns sync off and forgets the code. new_code creates one.
+message AutoSync {
+  bool update = 1;
+  string server = 2;
+  string code = 3;
+  bool new_code = 4;
+  int64 last_sync = 5;
+  optional string error = 6;
+  // The last run changed this device's favorites, History or positions.
+  bool changed = 7;
+}
+
 message FFIResult {
   bool success = 1;
   optional string error_message = 2;
@@ -381,6 +395,7 @@ message FFIResult {
     DownloadStatus download_status = 20;
     RelayInfo relay_info = 21;
     SyncFile sync_file = 22;
+    AutoSync auto_sync = 23;
   }
 }
 
