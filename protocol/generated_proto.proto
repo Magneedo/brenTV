@@ -349,6 +349,15 @@ message RelayInfo {
   string audio = 4;
 }
 
+// Empty input exports a new file. Import previews are read-only.
+message SyncFile {
+  bytes payload = 1;
+  string code = 2;
+  bool apply = 3;
+  uint32 matched = 4;
+  uint32 total = 5;
+}
+
 message FFIResult {
   bool success = 1;
   optional string error_message = 2;
@@ -371,6 +380,7 @@ message FFIResult {
     IdMessage disk_space = 19;
     DownloadStatus download_status = 20;
     RelayInfo relay_info = 21;
+    SyncFile sync_file = 22;
   }
 }
 

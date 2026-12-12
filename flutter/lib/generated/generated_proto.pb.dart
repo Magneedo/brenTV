@@ -4247,6 +4247,110 @@ class RelayInfo extends $pb.GeneratedMessage {
   void clearAudio() => $_clearField(4);
 }
 
+/// Empty input exports a new file. Import previews are read-only.
+class SyncFile extends $pb.GeneratedMessage {
+  factory SyncFile({
+    $core.List<$core.int>? payload,
+    $core.String? code,
+    $core.bool? apply,
+    $core.int? matched,
+    $core.int? total,
+  }) {
+    final result = create();
+    if (payload != null) result.payload = payload;
+    if (code != null) result.code = code;
+    if (apply != null) result.apply = apply;
+    if (matched != null) result.matched = matched;
+    if (total != null) result.total = total;
+    return result;
+  }
+
+  SyncFile._();
+
+  factory SyncFile.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SyncFile.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SyncFile',
+      package:
+          const $pb.PackageName(_omitMessageNames ? '' : 'generated_proto'),
+      createEmptyInstance: create)
+    ..a<$core.List<$core.int>>(
+        1, _omitFieldNames ? '' : 'payload', $pb.PbFieldType.OY)
+    ..aOS(2, _omitFieldNames ? '' : 'code')
+    ..aOB(3, _omitFieldNames ? '' : 'apply')
+    ..aI(4, _omitFieldNames ? '' : 'matched', fieldType: $pb.PbFieldType.OU3)
+    ..aI(5, _omitFieldNames ? '' : 'total', fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SyncFile clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SyncFile copyWith(void Function(SyncFile) updates) =>
+      super.copyWith((message) => updates(message as SyncFile)) as SyncFile;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SyncFile create() => SyncFile._();
+  @$core.override
+  SyncFile createEmptyInstance() => create();
+  @$core.pragma('dart2js:noInline')
+  static SyncFile getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SyncFile>(create);
+  static SyncFile? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.List<$core.int> get payload => $_getN(0);
+  @$pb.TagNumber(1)
+  set payload($core.List<$core.int> value) => $_setBytes(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasPayload() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearPayload() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get code => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set code($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasCode() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearCode() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.bool get apply => $_getBF(2);
+  @$pb.TagNumber(3)
+  set apply($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasApply() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearApply() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.int get matched => $_getIZ(3);
+  @$pb.TagNumber(4)
+  set matched($core.int value) => $_setUnsignedInt32(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasMatched() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearMatched() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.int get total => $_getIZ(4);
+  @$pb.TagNumber(5)
+  set total($core.int value) => $_setUnsignedInt32(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasTotal() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearTotal() => $_clearField(5);
+}
+
 enum FFIResult_Data {
   settings,
   source,
@@ -4266,6 +4370,7 @@ enum FFIResult_Data {
   diskSpace,
   downloadStatus,
   relayInfo,
+  syncFile,
   notSet
 }
 
@@ -4291,6 +4396,7 @@ class FFIResult extends $pb.GeneratedMessage {
     IdMessage? diskSpace,
     DownloadStatus? downloadStatus,
     RelayInfo? relayInfo,
+    SyncFile? syncFile,
   }) {
     final result = create();
     if (success != null) result.success = success;
@@ -4314,6 +4420,7 @@ class FFIResult extends $pb.GeneratedMessage {
     if (diskSpace != null) result.diskSpace = diskSpace;
     if (downloadStatus != null) result.downloadStatus = downloadStatus;
     if (relayInfo != null) result.relayInfo = relayInfo;
+    if (syncFile != null) result.syncFile = syncFile;
     return result;
   }
 
@@ -4345,6 +4452,7 @@ class FFIResult extends $pb.GeneratedMessage {
     19: FFIResult_Data.diskSpace,
     20: FFIResult_Data.downloadStatus,
     21: FFIResult_Data.relayInfo,
+    22: FFIResult_Data.syncFile,
     0: FFIResult_Data.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -4352,7 +4460,8 @@ class FFIResult extends $pb.GeneratedMessage {
       package:
           const $pb.PackageName(_omitMessageNames ? '' : 'generated_proto'),
       createEmptyInstance: create)
-    ..oo(0, [3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
+    ..oo(0,
+        [3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
     ..aOB(1, _omitFieldNames ? '' : 'success')
     ..aOS(2, _omitFieldNames ? '' : 'errorMessage')
     ..aOM<Settings>(3, _omitFieldNames ? '' : 'settings',
@@ -4391,6 +4500,8 @@ class FFIResult extends $pb.GeneratedMessage {
         subBuilder: DownloadStatus.create)
     ..aOM<RelayInfo>(21, _omitFieldNames ? '' : 'relayInfo',
         subBuilder: RelayInfo.create)
+    ..aOM<SyncFile>(22, _omitFieldNames ? '' : 'syncFile',
+        subBuilder: SyncFile.create)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -4429,6 +4540,7 @@ class FFIResult extends $pb.GeneratedMessage {
   @$pb.TagNumber(19)
   @$pb.TagNumber(20)
   @$pb.TagNumber(21)
+  @$pb.TagNumber(22)
   FFIResult_Data whichData() => _FFIResult_DataByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(3)
   @$pb.TagNumber(4)
@@ -4448,6 +4560,7 @@ class FFIResult extends $pb.GeneratedMessage {
   @$pb.TagNumber(19)
   @$pb.TagNumber(20)
   @$pb.TagNumber(21)
+  @$pb.TagNumber(22)
   void clearData() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -4666,6 +4779,17 @@ class FFIResult extends $pb.GeneratedMessage {
   void clearRelayInfo() => $_clearField(21);
   @$pb.TagNumber(21)
   RelayInfo ensureRelayInfo() => $_ensure(19);
+
+  @$pb.TagNumber(22)
+  SyncFile get syncFile => $_getN(20);
+  @$pb.TagNumber(22)
+  set syncFile(SyncFile value) => $_setField(22, value);
+  @$pb.TagNumber(22)
+  $core.bool hasSyncFile() => $_has(20);
+  @$pb.TagNumber(22)
+  void clearSyncFile() => $_clearField(22);
+  @$pb.TagNumber(22)
+  SyncFile ensureSyncFile() => $_ensure(20);
 }
 
 const $core.bool _omitFieldNames =

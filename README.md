@@ -13,6 +13,8 @@ branched from upstream commit `6ed07a9` (2026-07-18), one commit after v2.0.2.
 - Per source and media type: include or exclude categories (Xtream fetches only what's needed when it can).
 - Names-only channel and category tiles, with no artwork requests or decoding. The grid fills the window and loads more as you scroll.
 - Favorite channels and categories with the tile menu, right-click, F or long-press; Favorites has separate Channels, Movies, Series, and Categories tabs, in your own order (tile menu or Ctrl+↑/↓); F1–F9 in mpv follow it. `/` jumps to the search box. Settings → Start page opens a main page or a starred category.
+- Catalog movies and episodes save progress during playback and on close. Reopen one to resume.
+- Settings → Private sync transfers favorites, category favorites, recent history and movie positions. Save an encrypted file, then open it on another device with the same sources. Keep its 39-digit number separate from the file. Each export has a new number. Sync is manual and merges matching items. It does not transfer logins, media or removals.
 - Live program guide: compact now/next text for Xtream channels, plus program titles in the player. Settings can disable all guide requests.
 - Full program grid with six-hour windows, visible-row loading, and catch-up buttons only for eligible archived programs. Provider wall-clock dates are used for catch-up URLs.
 - Hide individual channels or whole categories with the tile menu or H; restore them in Settings without deleting favorites, history or positions.

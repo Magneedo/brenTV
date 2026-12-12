@@ -1,3 +1,4 @@
+import 'private_sync.dart';
 import 'library/recording_ui.dart';
 import 'dart:io';
 import 'library/library_settings.dart';
@@ -778,6 +779,23 @@ class _SettingsState extends State<SettingsView> {
               if (sources.isEmpty)
                 const ListTile(title: Text('No sources yet')),
               ...sources.map((source) => getSource(source, actionContext)),
+            ],
+          ),
+          _section(
+            'Private sync',
+            'Favorites, history and movie positions',
+            Icons.sync,
+            [
+              ListTile(
+                title: const Text('Sync with another device'),
+                subtitle: const Text(
+                  'Transfer an encrypted file without an account',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: (_) => const PrivateSync()),
+                ),
+              ),
             ],
           ),
           _section('About', 'Project and license', Icons.info_outline, [

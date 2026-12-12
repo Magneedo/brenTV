@@ -599,6 +599,20 @@ pub struct RelayInfo {
     #[prost(string, tag = "4")]
     pub audio: ::prost::alloc::string::String,
 }
+/// Empty input exports a new file. Import previews are read-only.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SyncFile {
+    #[prost(bytes = "vec", tag = "1")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub code: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub apply: bool,
+    #[prost(uint32, tag = "4")]
+    pub matched: u32,
+    #[prost(uint32, tag = "5")]
+    pub total: u32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FfiResult {
     #[prost(bool, tag = "1")]
@@ -607,7 +621,7 @@ pub struct FfiResult {
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(
         oneof = "ffi_result::Data",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22"
     )]
     pub data: ::core::option::Option<ffi_result::Data>,
 }
@@ -651,6 +665,8 @@ pub mod ffi_result {
         DownloadStatus(super::DownloadStatus),
         #[prost(message, tag = "21")]
         RelayInfo(super::RelayInfo),
+        #[prost(message, tag = "22")]
+        SyncFile(super::SyncFile),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

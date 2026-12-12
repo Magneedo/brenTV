@@ -124,6 +124,7 @@ dependencies = [
  "r2d2_sqlite",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rusqlite_migration",
  "serde",

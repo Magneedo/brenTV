@@ -20,6 +20,7 @@ mod settings;
 mod sort_type;
 mod source_type;
 mod sql;
+mod sync;
 mod transfers;
 mod types;
 mod utils;
@@ -957,4 +958,23 @@ pub extern "C" fn relay_close(task_id: u64, callback: FfiCallback, ptr: *const u
             anyhow::Ok(())
         },
     );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sync_file(task_id: u64, callback: FfiCallback, ptr: *const u8, len: usize) {
+    c::queue_blocking_with_message(
+        task_id,
+        callback,
+        ptr,
+        len,
+        |request: generated_proto::SyncFile| {
+            sync::exchange(request)
+                .map(generated_proto::ffi_result::Data::SyncFile)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Could not process the private sync file. Check the file and sync number."
+                    )
+                })
+        },
+    )
 }

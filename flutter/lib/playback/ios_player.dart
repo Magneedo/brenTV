@@ -159,6 +159,11 @@ class IosPlayer {
         (event) {
           if (event['position'] is num) {
             position = (event['position'] as num).toDouble();
+            if (event['type'] == 'position' &&
+                position > 0 &&
+                channel.mediaType == MediaType.movie) {
+              NativeBridge.instance.checkpointMovie(channel, offset + position);
+            }
           }
           if (event['type'] == 'closed') {
             failedEarly = event['failed'] == true;

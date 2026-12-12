@@ -1819,6 +1819,24 @@ final $typed_data.Uint8List relayInfoDescriptor = $convert.base64Decode(
     'CglSZWxheUluZm8SFAoFdG9rZW4YASABKAlSBXRva2VuEhIKBHBvcnQYAiABKA1SBHBvcnQSFA'
     'oFdmlkZW8YAyABKAlSBXZpZGVvEhQKBWF1ZGlvGAQgASgJUgVhdWRpbw==');
 
+@$core.Deprecated('Use syncFileDescriptor instead')
+const SyncFile$json = {
+  '1': 'SyncFile',
+  '2': [
+    {'1': 'payload', '3': 1, '4': 1, '5': 12, '10': 'payload'},
+    {'1': 'code', '3': 2, '4': 1, '5': 9, '10': 'code'},
+    {'1': 'apply', '3': 3, '4': 1, '5': 8, '10': 'apply'},
+    {'1': 'matched', '3': 4, '4': 1, '5': 13, '10': 'matched'},
+    {'1': 'total', '3': 5, '4': 1, '5': 13, '10': 'total'},
+  ],
+};
+
+/// Descriptor for `SyncFile`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List syncFileDescriptor = $convert.base64Decode(
+    'CghTeW5jRmlsZRIYCgdwYXlsb2FkGAEgASgMUgdwYXlsb2FkEhIKBGNvZGUYAiABKAlSBGNvZG'
+    'USFAoFYXBwbHkYAyABKAhSBWFwcGx5EhgKB21hdGNoZWQYBCABKA1SB21hdGNoZWQSFAoFdG90'
+    'YWwYBSABKA1SBXRvdGFs');
+
 @$core.Deprecated('Use fFIResultDescriptor instead')
 const FFIResult$json = {
   '1': 'FFIResult',
@@ -1995,6 +2013,15 @@ const FFIResult$json = {
       '9': 0,
       '10': 'relayInfo'
     },
+    {
+      '1': 'sync_file',
+      '3': 22,
+      '4': 1,
+      '5': 11,
+      '6': '.generated_proto.SyncFile',
+      '9': 0,
+      '10': 'syncFile'
+    },
   ],
   '8': [
     {'1': 'data'},
@@ -2027,5 +2054,6 @@ final $typed_data.Uint8List fFIResultDescriptor = $convert.base64Decode(
     'b0gAUgx0cmFuc2ZlckluZm8SOwoKZGlza19zcGFjZRgTIAEoCzIaLmdlbmVyYXRlZF9wcm90by'
     '5JZE1lc3NhZ2VIAFIJZGlza1NwYWNlEkoKD2Rvd25sb2FkX3N0YXR1cxgUIAEoCzIfLmdlbmVy'
     'YXRlZF9wcm90by5Eb3dubG9hZFN0YXR1c0gAUg5kb3dubG9hZFN0YXR1cxI7CgpyZWxheV9pbm'
-    'ZvGBUgASgLMhouZ2VuZXJhdGVkX3Byb3RvLlJlbGF5SW5mb0gAUglyZWxheUluZm9CBgoEZGF0'
-    'YUIQCg5fZXJyb3JfbWVzc2FnZQ==');
+    'ZvGBUgASgLMhouZ2VuZXJhdGVkX3Byb3RvLlJlbGF5SW5mb0gAUglyZWxheUluZm8SOAoJc3lu'
+    'Y19maWxlGBYgASgLMhkuZ2VuZXJhdGVkX3Byb3RvLlN5bmNGaWxlSABSCHN5bmNGaWxlQgYKBG'
+    'RhdGFCEAoOX2Vycm9yX21lc3NhZ2U=');

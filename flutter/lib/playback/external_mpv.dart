@@ -128,7 +128,8 @@ class ExternalMpv {
   int _generation = 0;
   int? _entryId;
   int _retries = 0;
-  bool _progressReady = false;
+  // The selected channel changes before mpv stops reporting the old file.
+  Channel? _loadedChannel;
   double? _highWater;
   double _forwardProgress = 0;
   final _failedAlternates = <int?>{};
@@ -302,7 +303,7 @@ class ExternalMpv {
         if (_process != process) return;
         final saved = _savePosition().catchError((_) {});
         _generation++;
-        _progressReady = false;
+        _loadedChannel = null;
         _ipc?.close();
         _ipc = null;
         _process = null;
@@ -376,6 +377,7 @@ class ExternalMpv {
     _guideInvalidation = null;
     final process = _process;
     _process = null;
+    _loadedChannel = null;
     _ipc?.close();
     _ipc = null;
     if (process != null) {
@@ -396,11 +398,13 @@ class ExternalMpv {
   }
 
   Future<void> _savePosition() async {
-    final channel = _channel;
+    final channel = _loadedChannel;
     final position = _properties['time-pos'];
     if (channel?.mediaType == MediaType.movie &&
         !channel!.transient &&
-        position is num) {
+        position is num &&
+        position.isFinite &&
+        position > 0) {
       await NativeBridge.instance.setMoviePosition(
         channel.id!,
         position.round(),
@@ -482,6 +486,7 @@ class ExternalMpv {
       await _record(null);
       unawaited(MediaLibrary.instance.playerStreamEnded());
     }
+    _loadedChannel = null;
     _channel = channel;
     MediaLibrary.instance.playing = channel.isLocal ? null : channel;
     MediaLibrary.instance.closePlayer = _stop;
@@ -557,7 +562,7 @@ class ExternalMpv {
       'start',
       position == null ? '0' : '$position',
     ]);
-    _progressReady = false;
+    _loadedChannel = null;
     _highWater = null;
     _forwardProgress = 0;
     _feed = feed;
@@ -567,6 +572,7 @@ class ExternalMpv {
     _guide.setVisible([feed.channel]);
     _guide.setActive(guideEnabled(feed.channel, _settings!, player: true));
     _properties.clear();
+    final target = _channel;
     final loaded = Completer<Map<String, dynamic>>();
     final subscription = ipc.events.listen(
       (event) {
@@ -575,6 +581,10 @@ class ExternalMpv {
                 (event['event'] == 'end-file' &&
                     (event['reason'] == 'error' ||
                         event['reason'] == 'eof')))) {
+          if (event['event'] == 'file-loaded' && identical(_ipc, ipc)) {
+            _properties.remove('time-pos');
+            _loadedChannel = target;
+          }
           loaded.complete(event);
         }
       },
@@ -592,6 +602,11 @@ class ExternalMpv {
         loaded.future.timeout(const Duration(seconds: 30)),
       ]);
       event = results[1] as Map<String, dynamic>;
+    } on TimeoutException {
+      // A delayed file-loaded has no entry ID. Retire this IPC connection
+      // before a subsequent load can mistake that event for its own.
+      if (identical(_ipc, ipc)) await _stop();
+      rethrow;
     } finally {
       await subscription.cancel();
     }
@@ -605,15 +620,17 @@ class ExternalMpv {
   }
 
   void _event(Map<String, dynamic> event) {
-    if (event['event'] == 'file-loaded') {
-      _progressReady = true;
-    } else if (event['event'] == 'property-change' && event['data'] != null) {
+    if (event['event'] == 'property-change' && event['data'] != null) {
       _properties[event['name'] as String] = event['data'];
       final position = event['data'];
-      if (_progressReady &&
+      final channel = _loadedChannel;
+      if (channel != null &&
           event['name'] == 'time-pos' &&
           position is num &&
           position.isFinite) {
+        if (channel.mediaType == MediaType.movie) {
+          NativeBridge.instance.checkpointMovie(channel, position);
+        }
         final current = position.toDouble();
         final previous = _highWater;
         if (previous == null) {
@@ -631,7 +648,7 @@ class ExternalMpv {
       }
     } else if (event['event'] == 'end-file') {
       unawaited(_savePosition().catchError((_) {}));
-      _progressReady = false;
+      _loadedChannel = null;
       if ((event['reason'] == 'error' || event['reason'] == 'eof') &&
           _channel?.mediaType == MediaType.livestream) {
         final generation = _generation;

@@ -87,6 +87,66 @@ VALUES (1,'FixtureAgent','http://localhost/fixture','http://localhost');
         final player = ExternalMpv.instance;
         MpvIpc? ipc;
         try {
+          // Two seekable films in the same mpv process. A late event for
+          // the old file must never replace the new film's resume point.
+          final movie = File('${dir.path}/one.mp4');
+          final generated = await Process.run('ffmpeg', [
+            '-v',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'color=s=32x32:r=30',
+            '-t',
+            '2400',
+            '-c:v',
+            'mpeg4',
+            movie.path,
+          ]);
+          expect(generated.exitCode, 0, reason: generated.stderr.toString());
+          final second = await movie.copy('${dir.path}/two.mp4');
+          final firstMovie = Channel(
+            id: 1,
+            name: 'First',
+            url: movie.uri.toString(),
+            mediaType: MediaType.movie,
+            sourceId: 1,
+            favorite: false,
+          );
+          final secondMovie = Channel(
+            id: 2,
+            name: 'Second',
+            url: second.uri.toString(),
+            mediaType: MediaType.movie,
+            sourceId: 1,
+            favorite: false,
+          );
+          final reuse = Settings(
+            hwdec: 'no',
+            mpvReuseWindow: true,
+            mpvExtraArgs: '--no-config --vo=null --ao=null',
+          );
+          await bridge.setMoviePosition(1, 1800);
+          await bridge.setMoviePosition(2, 300);
+          await player.play(context, firstMovie, reuse);
+          final movieSocket = '${(await root.list().single).path}/ipc';
+          ipc = await MpvIpc.connect(movieSocket);
+          Future<bool> near(int expected) async {
+            final position = await ipc!.command(['get_property', 'time-pos']);
+            return position is num && (position - expected).abs() < 5;
+          }
+
+          await waitFor(() => near(1800));
+          await player.play(context, secondMovie, reuse);
+          await waitFor(() => near(300));
+          expect(await bridge.getMoviePosition(1), closeTo(1800, 5));
+          expect(await bridge.getMoviePosition(2), closeTo(300, 5));
+          await ipc.command(['quit']);
+          ipc.close();
+          await waitFor(() async => (await root.list().toList()).isEmpty);
+          await bridge.setMoviePosition(1, 0);
+          await bridge.setMoviePosition(2, 0);
+
           await player.play(
             context,
             one,

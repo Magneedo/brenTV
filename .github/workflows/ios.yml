@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           app=flutter/build/ios/iphoneos/Runner.app
           nm -gU "$app/Runner" > "$RUNNER_TEMP/ffi-symbols.txt"
-          for symbol in initialize get_channels save_source get_stream_variants get_now_next get_schedule get_catchup set_hidden restore_all_hidden favorite_group swap_favorites get_transfer_info get_disk_space download_file download_progress stop_download relay_open relay_close; do
+          for symbol in initialize get_channels save_source get_stream_variants get_now_next get_schedule get_catchup set_hidden restore_all_hidden favorite_group swap_favorites get_transfer_info get_disk_space download_file download_progress stop_download relay_open relay_close sync_file; do
             if ! grep -Eq " _${symbol}$" "$RUNNER_TEMP/ffi-symbols.txt"; then
               echo "::error::Missing Rust FFI symbol: $symbol"
               exit 1
@@ -119,7 +119,7 @@ jobs:
           set -euo pipefail
           flutter build ipa --release --no-pub --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
           nm -gU build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner > "$RUNNER_TEMP/signed-ffi-symbols.txt"
-          for symbol in initialize get_channels save_source get_stream_variants get_now_next get_schedule get_catchup set_hidden restore_all_hidden favorite_group swap_favorites get_transfer_info get_disk_space download_file download_progress stop_download relay_open relay_close; do
+          for symbol in initialize get_channels save_source get_stream_variants get_now_next get_schedule get_catchup set_hidden restore_all_hidden favorite_group swap_favorites get_transfer_info get_disk_space download_file download_progress stop_download relay_open relay_close sync_file; do
             if ! grep -Eq " _${symbol}$" "$RUNNER_TEMP/signed-ffi-symbols.txt"; then
               echo "::error::Missing archived Rust FFI symbol: $symbol"
               exit 1

@@ -402,13 +402,56 @@ class NativeBridge {
     return write;
   }
 
+  Future<pb.SyncFile> syncFile(pb.SyncFile request) async {
+    await _positionWrite;
+    final reply = await _executeWithMsg(
+      request,
+      (id, ptr, len, cb) => _bindings.sync_file(id, cb, ptr, len),
+    );
+    if (request.apply) _catalogChanged();
+    return reply.syncFile;
+  }
+
   Future<void> addLastWatched(int id) async {
     await _executeWithMsg(pb.IdMessage(value: Int64(id)), (id, ptr, len, cb) {
       _bindings.add_last_watched(id, cb, ptr, len);
     });
   }
 
-  Future<void> setMoviePosition(int channelId, int position) async {
+  // Order checkpoints and the final close write, even when SQLite is busy.
+  Future<void> _positionWrite = Future.value();
+  int? _checkpointId;
+  int _checkpointSeconds = 0;
+
+  void checkpointMovie(Channel channel, num seconds) {
+    final id = channel.id;
+    if (id == null ||
+        channel.transient ||
+        channel.mediaType != MediaType.movie ||
+        !seconds.isFinite ||
+        seconds < 1) {
+      return;
+    }
+    final position = seconds.toInt();
+    if (_checkpointId != id) {
+      _checkpointId = id;
+      _checkpointSeconds = 0;
+    }
+    if ((position - _checkpointSeconds).abs() < 10) return;
+    unawaited(setMoviePosition(id, position).catchError((_) {}));
+  }
+
+  Future<void> setMoviePosition(int channelId, int position) {
+    _checkpointId = channelId;
+    _checkpointSeconds = position;
+    final write = _positionWrite.then(
+      (_) => _writePosition(channelId, position),
+    );
+    _positionWrite = write.catchError((_) {});
+    return write;
+  }
+
+  Future<void> _writePosition(int channelId, int position) async {
     await _executeWithMsg(
       pb.MoviePosition(channelId: Int64(channelId), position: Int64(position)),
       (id, ptr, len, cb) {
@@ -418,6 +461,7 @@ class NativeBridge {
   }
 
   Future<int?> getMoviePosition(int id) async {
+    await _positionWrite;
     final result = await _executeWithMsg(pb.IdMessage(value: Int64(id)), (
       id,
       ptr,

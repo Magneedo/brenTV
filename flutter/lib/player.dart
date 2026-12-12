@@ -211,6 +211,13 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
       player.stream.track.listen((_) => _refresh()),
       player.stream.buffering.listen((_) => _refresh()),
       player.stream.playing.listen((playing) {
+        if (!playing &&
+            !switching &&
+            !exiting &&
+            mounted &&
+            player.state.position > Duration.zero) {
+          unawaited(_savePosition());
+        }
         // Paused, the controls stay; playing again, they hide after a while.
         if (mounted && !exiting) _showControls();
       }),
@@ -257,6 +264,9 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
           _resumeRecordingPending = false;
           unawaited(MediaLibrary.instance.resumePlayerRecordings());
         }
+        if (!_openFailed && channel.mediaType == MediaType.movie) {
+          NativeBridge.instance.checkpointMovie(channel, position.inSeconds);
+        }
         final previous = lastPosition;
         if (previous == null) {
           lastPosition = position;
@@ -299,6 +309,7 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
         channel.transient ||
         opening ||
         lastPosition == null ||
+        player.state.position <= Duration.zero ||
         _openFailed) {
       return;
     }
@@ -1060,13 +1071,14 @@ class _PlayerState extends State<Player> with SingleTickerProviderStateMixin {
 
   Future<void> _exit() async {
     exiting = true;
-    unawaited(_savePosition());
+    final saved = _savePosition();
     try {
       // A scheduled recording waits for the player's connection to close.
       await player.stop();
     } catch (_) {
       // The route can be disposed while the player is stopping.
     }
+    await saved;
     if (_fullscreen) {
       _fullscreen = false;
       try {
