@@ -20,6 +20,7 @@ class IosPlayer {
     String url,
     Map<String, String> headers, {
     required bool ignoreSsl,
+    bool Function(LiveRelay)? onOpen,
     required bool force,
   })
   prepareLive = LivePreparation.run;
@@ -29,6 +30,7 @@ class IosPlayer {
     String url,
     Map<String, String> headers, {
     required bool ignoreSsl,
+    bool Function(LiveRelay)? onOpen,
     required double start,
   })
   prepareMovie = LivePreparation.movie;
@@ -106,10 +108,14 @@ class IosPlayer {
           !channel.isLocal &&
           (channel.url!.startsWith('http://') ||
               channel.url!.startsWith('https://'));
-      Future<LivePreparation> prepare({required bool force}) => prepareLive(
+      Future<LivePreparation> prepare(
+        bool Function(LiveRelay) onOpen, {
+        required bool force,
+      }) => prepareLive(
         channel.url!,
         sent,
         ignoreSsl: headers?.ignoreSSL == 'true',
+        onOpen: onOpen,
         force: force,
       );
       // Movies and episodes in a container Apple cannot open (MKV, AVI…) are
@@ -119,32 +125,35 @@ class IosPlayer {
           !channel.isLocal &&
           (channel.url!.startsWith('http://') ||
               channel.url!.startsWith('https://'));
-      Future<LivePreparation> convert() => prepareMovie(
-        channel.url!,
-        sent,
-        ignoreSsl: headers?.ignoreSSL == 'true',
-        start: saved?.toDouble() ?? 0,
-      );
+      Future<LivePreparation> convert(bool Function(LiveRelay) onOpen) =>
+          prepareMovie(
+            channel.url!,
+            sent,
+            ignoreSsl: headers?.ignoreSSL == 'true',
+            onOpen: onOpen,
+            start: saved?.toDouble() ?? 0,
+          );
       var canFallBack = false;
       if (live) {
         final known = library.preferences;
         final prepared = await _busy(
           context,
           'Opening channel…',
-          prepare(
+          (onOpen) => prepare(
+            onOpen,
             force:
                 known.relayAlways || known.relayChannels.contains(channel.id),
           ),
         );
         if (prepared == null || !context.mounted) return;
         if (prepared.failed) {
-          libraryMessage(context, _unplayable);
+          libraryMessage(context, prepared.message ?? _unplayable);
           return;
         }
         relay = prepared.relay;
         canFallBack = prepared.canFallBack;
       } else if (file && !appleContainer(channel.url!)) {
-        final prepared = await _busy(context, 'Preparing video…', convert());
+        final prepared = await _busy(context, 'Preparing video…', convert);
         if (prepared == null || !context.mounted) return;
         if (prepared.relay == null) {
           libraryMessage(context, prepared.message ?? _unconvertible);
@@ -222,7 +231,7 @@ class IosPlayer {
         final prepared = await _busy(
           context,
           live ? 'Opening channel…' : 'Preparing video…',
-          live ? prepare(force: true) : convert(),
+          (onOpen) => live ? prepare(onOpen, force: true) : convert(onOpen),
         );
         if (prepared == null || !context.mounted) break;
         if (prepared.relay == null) {
@@ -309,15 +318,21 @@ class IosPlayer {
   static const _unplayable =
       'This channel could not be prepared for Apple’s player. It may be offline; try another feed.';
 
-  /// Shows "Opening channel…" if [work] takes a moment. Null when the user
-  /// cancels; the abandoned result is then cleaned up when it arrives.
+  /// Close an opened relay as soon as preparation is canceled. A relay
+  /// still connecting will be closed as soon as it registers.
   static Future<LivePreparation?> _busy(
     BuildContext context,
     String label,
-    Future<LivePreparation> work,
+    Future<LivePreparation> Function(bool Function(LiveRelay) onOpen) begin,
   ) async {
     final navigator = Navigator.of(context, rootNavigator: true);
     final canceled = Completer<LivePreparation?>();
+    LiveRelay? pending;
+    final work = begin((relay) {
+      if (canceled.isCompleted) return false;
+      pending = relay;
+      return true;
+    });
     var shown = false, done = false;
     final timer = Timer(const Duration(milliseconds: 400), () {
       if (done || !navigator.mounted) return;
@@ -346,12 +361,17 @@ class IosPlayer {
             ),
           ],
         ),
-      );
+      ).then((_) {
+        shown = false;
+        if (!done && !canceled.isCompleted) canceled.complete(null);
+      });
     });
     try {
       final result = await Future.any([work, canceled.future]);
-      if (result == null) {
+      if (result == null || !context.mounted) {
         unawaited(work.then((late) => late.relay?.close()).catchError((_) {}));
+        unawaited(pending?.close());
+        return null;
       }
       return result;
     } finally {
@@ -364,6 +384,12 @@ class IosPlayer {
 
 /// The outcome of inspecting a live stream before it is opened.
 class LivePreparation {
+  static const _redirectFailure = LivePreparation(
+    failed: true,
+    message:
+        'Provider redirect blocked. Check for a redirect loop or a switch from HTTPS to HTTP.',
+  );
+
   /// Running repackager to play from, or null to play the provider's stream.
   final LiveRelay? relay;
 
@@ -392,6 +418,7 @@ class LivePreparation {
     String url,
     Map<String, String> headers, {
     required bool ignoreSsl,
+    bool Function(LiveRelay)? onOpen,
     required double start,
     Future<LiveRelay> Function()? open,
     Future<int> Function(String folder)? freeSpace,
@@ -407,6 +434,11 @@ class LivePreparation {
                 seekable: true,
               ))();
     } catch (_) {
+      // File requests only start when the converter reads its first range.
+      return const LivePreparation(failed: true);
+    }
+    if (onOpen != null && !onOpen(relay)) {
+      await relay.close();
       return const LivePreparation(failed: true);
     }
     final name = IosPlayer._extension(url);
@@ -445,6 +477,7 @@ class LivePreparation {
     String url,
     Map<String, String> headers, {
     required bool ignoreSsl,
+    bool Function(LiveRelay)? onOpen,
     required bool force,
     Future<LiveRelay> Function()? open,
   }) async {
@@ -457,10 +490,17 @@ class LivePreparation {
                 headers: headers,
                 ignoreSsl: ignoreSsl,
               ))();
-    } catch (_) {
+    } catch (error) {
+      if (error.toString().contains('Provider redirect blocked')) {
+        return _redirectFailure;
+      }
       // Unreachable as a plain stream. Its HLS address may still work, and
       // Apple's player reports the failure if not.
       return const LivePreparation();
+    }
+    if (onOpen != null && !onOpen(relay)) {
+      await relay.close();
+      return const LivePreparation(failed: true);
     }
     final plan = relay.plan;
     if (plan.known && (force || plan.required)) {

@@ -109,9 +109,7 @@ pub fn queue_async_with_message<M, Fut, R>(
     Fut: Future<Output = R> + Send + 'static,
     R: ResultFfiExt,
 {
-    let decoded = decode(ptr, len).and_then(|bytes| {
-        M::decode(bytes.as_slice()).map_err(|e| anyhow::anyhow!("Failed to parse protobuf: {e}"))
-    });
+    let decoded = decode::<M>(ptr, len);
 
     queue_async(task_id, callback, async move {
         match decoded {
@@ -131,9 +129,7 @@ pub fn queue_blocking_with_message<M, R>(
     M: prost::Message + Default + 'static,
     R: ResultFfiExt,
 {
-    let decoded = decode(ptr, len).and_then(|bytes| {
-        M::decode(bytes.as_slice()).map_err(|e| anyhow::anyhow!("Failed to parse protobuf: {e}"))
-    });
+    let decoded = decode::<M>(ptr, len);
 
     queue_blocking(task_id, callback, move || match decoded {
         Ok(proto_msg) => f(proto_msg).into_ffi(),
@@ -149,16 +145,17 @@ fn send_to_callback(task_id: u64, callback: FfiCallback, msg: FfiResult) {
     callback(task_id, ptr, len);
 }
 
-pub fn decode(ptr: *const u8, len: usize) -> Result<Vec<u8>> {
-    // A protobuf message whose fields are all defaults encodes to 0 bytes.
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if ptr.is_null() {
-        return Err(anyhow::anyhow!("Failed to decode, ptr is null"));
-    }
-    let raw_slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Ok(raw_slice.to_vec())
+fn decode<M: Message + Default>(ptr: *const u8, len: usize) -> Result<M> {
+    // Decode synchronously while the FFI caller still owns the input.
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        if ptr.is_null() {
+            return Err(anyhow::anyhow!("Failed to decode, ptr is null"));
+        }
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    M::decode(bytes).map_err(|e| anyhow::anyhow!("Failed to parse protobuf: {e}"))
 }
 
 static RUNTIME: LazyLock<Runtime> =

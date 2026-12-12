@@ -216,7 +216,7 @@ pub async fn get_m3u8_from_link(mut source: Source, _wipe: bool) -> Result<Refre
         sql::create_or_find_source_by_name(tx, &source)
     })?);
     let result: Result<RefreshStats> = async {
-        let client = reqwest::Client::builder()
+        let client = crate::utils::provider_client(10)
             .user_agent(get_user_agent_from_source(&source)?)
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(30))
@@ -226,7 +226,7 @@ pub async fn get_m3u8_from_link(mut source: Source, _wipe: bool) -> Result<Refre
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| e.without_url())?;
+            .map_err(crate::utils::provider_error)?;
         // The playlist can contain credentials. Keep one anonymous file per refresh.
         let dir = utils::TEMP_PATH.get().context("no temp path")?;
         std::fs::create_dir_all(dir)?;

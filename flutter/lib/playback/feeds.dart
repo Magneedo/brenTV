@@ -75,14 +75,19 @@ String? xtreamHlsUrl(String url) {
 /// than guessing, so unavailable qualities are never listed. When the probe
 /// found a multi-variant master (possibly the `.m3u8` twin of a `.ts` URL),
 /// Auto plays that master, adaptively.
-Future<List<Feed>> loadFeeds(Channel channel) async {
+Future<List<Feed>> loadFeeds(
+  Channel channel, {
+  bool probeVariants = true,
+}) async {
   if (channel.transient) return [Feed(channel, channel.url!)];
   final url = channel.url!;
   final probe = xtreamHlsUrl(url) ?? url;
   final results = await Future.wait([
-    NativeBridge.instance
-        .getStreamVariants(channel.id!, probe)
-        .catchError((_) => pb.StreamVariantList()),
+    probeVariants
+        ? NativeBridge.instance
+              .getStreamVariants(channel.id!, probe)
+              .catchError((_) => pb.StreamVariantList())
+        : Future.value(pb.StreamVariantList()),
     NativeBridge.instance
         .getAlternates(channel.id!)
         .catchError((_) => <Channel>[]),

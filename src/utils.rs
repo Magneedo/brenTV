@@ -9,6 +9,33 @@ pub static TEMP_PATH: OnceLock<String> = OnceLock::new();
 // Largest playlist or provider reply a refresh will download.
 pub const MAX_CATALOG_BYTES: usize = 512 << 20;
 
+/// Do not send a provider's signed URL or headers over plaintext after TLS.
+/// Explicit HTTP sources still work. Keep each client's redirect limit.
+pub fn provider_client(max_redirects: usize) -> reqwest::ClientBuilder {
+    let limit = reqwest::redirect::Policy::limited(max_redirects);
+    reqwest::Client::builder()
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().scheme() != "https"
+                && attempt.previous().iter().any(|url| url.scheme() == "https")
+            {
+                return attempt.error("Refused insecure provider redirect");
+            }
+            limit.redirect(attempt)
+        }))
+}
+
+pub const REDIRECT_BLOCKED: &str =
+    "Provider redirect blocked. Check for a redirect loop or a switch from HTTPS to HTTP.";
+
+pub fn provider_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_redirect() {
+        anyhow!(REDIRECT_BLOCKED)
+    } else {
+        anyhow!("{}", error.without_url())
+    }
+}
+
 /// Imports (`wipe` false: new source) or refreshes a source. The importers
 /// return stats (with `error` set and the previous data kept when the import
 /// as a whole failed); unexpected errors become such stats here. Stats of an

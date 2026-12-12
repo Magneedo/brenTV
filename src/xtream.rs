@@ -29,7 +29,7 @@ const LIVE_STREAM_EXTENSION: &str = "ts";
 const NO_SEASON_NUMBER: i64 = -9999;
 // Reuse HTTP connections across requests and bound stalled provider refreshes.
 static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
+    crate::utils::provider_client(10)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .build()
@@ -370,7 +370,7 @@ where
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.without_url())?;
+        .map_err(crate::utils::provider_error)?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
         anyhow::ensure!(

@@ -46,6 +46,23 @@ Future<void> main() async {
       gen.InitMessage(dbPath: appDir.path, tempPath: tempDir.path),
     );
   } catch (e, stack) {
+    if (e.toString().contains('Cannot access the private database files')) {
+      runApp(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'brenTV cannot open its private library. Check the app folder permissions and make sure the database files are writable and not linked.',
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     if (!e.toString().contains(appDir.path)) {
       developer.log(
         "Failed to initialize NativeBridge",

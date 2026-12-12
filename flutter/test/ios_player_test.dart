@@ -24,6 +24,18 @@ Channel fixture(String url) => Channel(
   favorite: false,
 );
 
+class _OpeningRelay implements LiveRelay {
+  int closes = 0;
+
+  @override
+  Future<void> close() async {
+    closes++;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final calls = <MethodCall>[];
@@ -31,10 +43,10 @@ void main() {
     calls.clear();
     // No stream is inspected unless a test asks for it.
     IosPlayer.prepareLive =
-        (url, headers, {required ignoreSsl, required force}) async =>
+        (url, headers, {required ignoreSsl, required force, onOpen}) async =>
             const LivePreparation();
     IosPlayer.prepareMovie =
-        (url, headers, {required ignoreSsl, required start}) async =>
+        (url, headers, {required ignoreSsl, required start, onOpen}) async =>
             const LivePreparation(failed: true);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(IosNativePlayer.channel, (call) async {
@@ -46,6 +58,36 @@ void main() {
     () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(IosNativePlayer.channel, null),
   );
+  testWidgets('Cancel releases the relay before preparation finishes', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('Library'))),
+    );
+    final relay = _OpeningRelay();
+    final pending = Completer<LivePreparation>();
+    IosPlayer.prepareLive =
+        (url, headers, {required ignoreSsl, required force, onOpen}) {
+          expect(onOpen!(relay), isTrue);
+          return pending.future;
+        };
+    final opening = IosPlayer.open(
+      tester.element(find.text('Library')),
+      fixture('http://127.0.0.1/live.ts')..id = null,
+      Settings(showProgrammes: false),
+    );
+    await tester.pump(const Duration(milliseconds: 401));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    expect(relay.closes, 1);
+    expect(pending.isCompleted, isFalse);
+    pending.complete(const LivePreparation(failed: true));
+    await opening;
+    await tester.pumpAndSettle();
+    expect(find.text('Library'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'open'), isEmpty);
+  });
   testWidgets('every format uses native UI, errors never open a Flutter player', (
     tester,
   ) async {
@@ -218,13 +260,14 @@ void main() {
         },
       );
       IosPlayer.prepareLive =
-          (url, headers, {required ignoreSsl, required force}) {
+          (url, headers, {required ignoreSsl, required force, onOpen}) {
             forced.add(force);
             return LivePreparation.run(
               url,
               headers,
               ignoreSsl: ignoreSsl,
               force: force,
+              onOpen: onOpen,
               open: () => relay('h264'),
             );
           };
@@ -266,12 +309,13 @@ void main() {
       calls.clear();
       forced.clear();
       IosPlayer.prepareLive =
-          (url, headers, {required ignoreSsl, required force}) =>
+          (url, headers, {required ignoreSsl, required force, onOpen}) =>
               LivePreparation.run(
                 url,
                 headers,
                 ignoreSsl: ignoreSsl,
                 force: force,
+                onOpen: onOpen,
                 open: () => relay('hevc'),
               );
       final second = IosPlayer.open(
@@ -328,7 +372,7 @@ void main() {
 
     var conversions = 0, closed = 0;
     IosPlayer.prepareMovie =
-        (url, headers, {required ignoreSsl, required start}) async {
+        (url, headers, {required ignoreSsl, required start, onOpen}) async {
           conversions++;
           expect(start, 0);
           return LivePreparation(

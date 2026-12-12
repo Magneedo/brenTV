@@ -43,7 +43,7 @@ fn resolve(conn: &Connection, id: i64) -> Result<Option<Identity>> {
 }
 
 pub async fn get_now_next(id: i64) -> Result<NowNext> {
-    if crate::settings::get_settings()
+    if crate::settings::guide_settings()
         .map_err(|_| anyhow!("EPG database unavailable"))?
         .show_programmes
         == Some(false)
@@ -92,11 +92,9 @@ async fn request_action(identity: &Identity, full: bool) -> Result<Vec<u8>> {
     let client = if let Some(client) = CLIENT.get() {
         client
     } else {
-        let client = Client::builder()
-            .referer(false)
+        let client = crate::utils::provider_client(3)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::limited(3))
             .build()
             .map_err(|_| anyhow!("EPG client unavailable"))?;
         CLIENT.get_or_init(|| client)
@@ -645,7 +643,7 @@ mod tests {
 }
 
 fn guide_enabled(full: bool) -> Result<bool> {
-    let s = crate::settings::get_settings().map_err(|_| anyhow!("EPG database unavailable"))?;
+    let s = crate::settings::guide_settings().map_err(|_| anyhow!("EPG database unavailable"))?;
     Ok(s.show_programmes != Some(false) && (!full || s.enable_full_guide != Some(false)))
 }
 pub async fn get_schedule(
@@ -690,7 +688,7 @@ pub async fn get_schedule(
         supported: true,
         programmes,
         catchup_supported: archive
-            && crate::settings::get_settings()?.enable_catchup != Some(false),
+            && crate::settings::guide_settings()?.enable_catchup != Some(false),
         archive_days: days,
     })
 }
@@ -714,7 +712,7 @@ fn archive(id: i64) -> Result<(bool, u32)> {
         .unwrap_or_default())
 }
 pub async fn get_catchup(id: i64, start: i64, stop: i64) -> Result<crate::types::Channel> {
-    if !guide_enabled(true)? || crate::settings::get_settings()?.enable_catchup == Some(false) {
+    if !guide_enabled(true)? || crate::settings::guide_settings()?.enable_catchup == Some(false) {
         bail!("Catch-up disabled");
     }
     let identity = {
@@ -747,7 +745,7 @@ pub async fn get_catchup(id: i64, start: i64, stop: i64) -> Result<crate::types:
         resolve(&conn, id)?
     };
     if !guide_enabled(true)?
-        || crate::settings::get_settings()?.enable_catchup == Some(false)
+        || crate::settings::guide_settings()?.enable_catchup == Some(false)
         || current.as_ref() != Some(&identity)
         || archive(id)? != (supported, days)
     {

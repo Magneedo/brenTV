@@ -4,13 +4,16 @@ use std::{path::PathBuf, str::FromStr};
 use tracing_subscriber::prelude::*;
 
 pub fn init_logger() {
-    unsafe {
-        std::env::set_var("RUST_BACKTRACE", "1");
-    }
     let _ = tracing_log::LogTracer::init();
 
     let file_layer = get_and_create_log_path()
-        .and_then(|path| std::fs::File::create(path).map_err(Into::into))
+        .and_then(|path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            Ok(options.open(path)?)
+        })
         .map(|file| {
             tracing_subscriber::fmt::layer()
                 .with_writer(file)
@@ -67,6 +70,6 @@ fn get_and_create_log_path() -> Result<String> {
 
 fn get_log_name() -> String {
     let current_time = Local::now();
-    let formatted_time = current_time.format("%Y-%m-%d-%H-%M-%S").to_string();
+    let formatted_time = current_time.format("%Y-%m-%d-%H-%M-%S-%f").to_string();
     format!("{formatted_time}.log")
 }

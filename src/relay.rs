@@ -10,10 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -28,7 +25,8 @@ const PROBE_BYTES: usize = 3 * 1024 * 1024;
 struct Session {
     request: RelayRequest,
     directory: PathBuf,
-    closed: AtomicBool,
+    client: reqwest::Client,
+    closed: tokio::sync::watch::Sender<bool>,
     /// The open provider response and what was read from it while probing.
     /// The first `input.ts` reader takes both, so no second connection is made.
     input: Mutex<Option<(reqwest::Response, Vec<u8>)>>,
@@ -45,19 +43,23 @@ fn token() -> Result<String> {
 }
 
 fn client(request: &RelayRequest) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(crate::utils::provider_client(10)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(15))
         .danger_accept_invalid_certs(request.ignore_ssl)
         .build()?)
 }
 
-async fn connect(request: &RelayRequest, range: Option<&str>) -> Result<reqwest::Response> {
+async fn connect(
+    client: &reqwest::Client,
+    request: &RelayRequest,
+    range: Option<&str>,
+) -> Result<reqwest::Response> {
     let url = reqwest::Url::parse(&request.url).map_err(|_| anyhow!("Invalid URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("Only HTTP streams can be relayed");
     }
-    let mut get = client(request)?.get(url);
+    let mut get = client.get(url);
     for (name, value) in [
         (reqwest::header::USER_AGENT, &request.user_agent),
         (reqwest::header::REFERER, &request.referrer),
@@ -73,7 +75,7 @@ async fn connect(request: &RelayRequest, range: Option<&str>) -> Result<reqwest:
     let response = tokio::time::timeout(Duration::from_secs(12), get.send())
         .await
         .map_err(|_| anyhow!("Timed out"))?
-        .map_err(|e| anyhow!("{}", e.without_url()))?;
+        .map_err(crate::utils::provider_error)?;
     if !response.status().is_success() {
         bail!("HTTP status {}", response.status().as_u16());
     }
@@ -226,10 +228,11 @@ pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
         bail!("Invalid folder");
     }
     // A file is fetched on demand, in whatever ranges its reader asks for.
+    let client = client(&request)?;
     let mut input = None;
     let mut found = Program::default();
     if !request.seekable {
-        let mut response = connect(&request, None).await?;
+        let mut response = connect(&client, &request, None).await?;
         let mut head = Vec::new();
         let mut map = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -251,7 +254,8 @@ pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
         Arc::new(Session {
             request,
             directory,
-            closed: AtomicBool::new(false),
+            client,
+            closed: tokio::sync::watch::Sender::new(false),
             input: Mutex::new(input),
         }),
     );
@@ -266,7 +270,7 @@ pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
 /// Ends a session: its provider connection closes and its files are refused.
 pub fn close(token: &str) {
     if let Some(session) = SESSIONS.lock().unwrap().remove(token) {
-        session.closed.store(true, Ordering::Relaxed);
+        session.closed.send_replace(true);
         session.input.lock().unwrap().take();
     }
 }
@@ -332,26 +336,42 @@ async fn serve(mut socket: TcpStream) -> Result<()> {
         key.eq_ignore_ascii_case("range")
             .then(|| value.trim().to_string())
     });
+    // Cancel even a stalled upstream read or connect when the player leaves.
+    let mut closed = session.closed.subscribe();
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|done| *done) => Ok(()),
+        result = send(&mut socket, &session, name, range, method == "HEAD") => result,
+    }
+}
+
+async fn send(
+    socket: &mut TcpStream,
+    session: &Session,
+    name: &str,
+    range: Option<String>,
+    head_only: bool,
+) -> Result<()> {
     if session.request.seekable {
         if name.starts_with("input.") {
-            return ranged(&mut socket, &session, range.as_deref(), method == "HEAD").await;
+            return ranged(socket, session, range.as_deref(), head_only).await;
         }
     } else if name == "input.ts" {
-        if method == "HEAD" {
-            return head(&mut socket, "200 OK", "video/mp2t", "").await;
+        if head_only {
+            return head(socket, "200 OK", "video/mp2t", "").await;
         }
-        return input(&mut socket, &session).await;
+        return input(socket, session).await;
     }
     let range = range.and_then(|value| {
         let (from, to) = value.strip_prefix("bytes=")?.split_once('-')?;
         Some((from.parse::<u64>().ok()?, to.parse::<u64>().ok()))
     });
     file(
-        &mut socket,
+        socket,
         &session.directory.join(name),
         name,
         range,
-        method == "HEAD",
+        head_only,
     )
     .await
 }
@@ -374,7 +394,7 @@ async fn file(
         _ => "application/octet-stream",
     };
     let (from, to, status) = match range {
-        Some((from, to)) if from < size => (
+        Some((from, to)) if from < size && to.is_none_or(|end| end >= from) => (
             from,
             to.unwrap_or(size - 1).min(size - 1),
             "206 Partial Content",
@@ -412,7 +432,7 @@ async fn ranged(
     range: Option<&str>,
     head_only: bool,
 ) -> Result<()> {
-    let Ok(mut response) = connect(&session.request, range).await else {
+    let Ok(mut response) = connect(&session.client, &session.request, range).await else {
         return refuse(socket, "502 Bad Gateway").await;
     };
     let status = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -433,7 +453,7 @@ async fn ranged(
     if head_only {
         return Ok(());
     }
-    while !session.closed.load(Ordering::Relaxed) {
+    while !*session.closed.borrow() {
         match response.chunk().await {
             Ok(Some(chunk)) => socket.write_all(&chunk).await?,
             _ => break,
@@ -453,7 +473,7 @@ async fn input(socket: &mut TcpStream, session: &Session) -> Result<()> {
     };
     socket.write_all(&buffered).await?;
     let mut failures = 0;
-    while !session.closed.load(Ordering::Relaxed) {
+    while !*session.closed.borrow() {
         let Some(current) = response.as_mut() else {
             if failures >= 5 {
                 break;
@@ -461,7 +481,7 @@ async fn input(socket: &mut TcpStream, session: &Session) -> Result<()> {
             if failures > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            match connect(&session.request, None).await {
+            match connect(&session.client, &session.request, None).await {
                 Ok(next) => response = Some(next),
                 Err(_) => failures += 1,
             }
@@ -591,6 +611,59 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_session_interrupts_a_stalled_provider() {
+        RUNTIME.block_on(async {
+            let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let info = open(RelayRequest {
+                url: format!("http://{}/movie.mp4", provider.local_addr().unwrap()),
+                directory: dir.path().to_string_lossy().into_owned(),
+                seekable: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let path = format!("/{}/input.mp4", info.token);
+            let mut reader = TcpStream::connect(("127.0.0.1", info.port as u16))
+                .await
+                .unwrap();
+            reader
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(3), provider.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = [0; 4096];
+            assert!(upstream.read(&mut buf).await.unwrap() > 0);
+            upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\na")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut data = Vec::new();
+                while !data.ends_with(b"\r\n\r\na") {
+                    let count = reader.read(&mut buf).await.unwrap();
+                    assert!(count > 0);
+                    data.extend_from_slice(&buf[..count]);
+                }
+            })
+            .await
+            .unwrap();
+            close(&info.token);
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                upstream.read_to_end(&mut Vec::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+        });
+    }
+
+    #[test]
     fn relays_one_connection_then_reconnects_and_serves_only_its_folder() {
         RUNTIME.block_on(relays_one_connection_then_reconnects_and_serves_only_its_folder_body());
     }
@@ -658,6 +731,13 @@ mod tests {
         .await;
         assert!(head.starts_with("HTTP/1.1 206") && head.contains("bytes 2-5/10"));
         assert_eq!(body, b"2345");
+        let (head, body) = get(
+            info.port,
+            &format!("/{}/seg1.m4s", info.token),
+            Some("bytes=5-2"),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 416") && body.is_empty());
         for path in [
             format!("/{}/../secret.txt", info.token),
             format!("/{}/..%2Fsecret.txt", info.token),

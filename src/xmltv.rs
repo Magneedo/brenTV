@@ -21,10 +21,22 @@ struct Identity {
     updated: Option<i64>,
     agent: Option<String>,
 }
+impl Identity {
+    fn same_source(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.url == other.url
+            && self.source_url == other.source_url
+            && self.updated == other.updated
+            && self.agent == other.agent
+    }
+}
 struct Cache {
     identity: Identity,
     fetched: Instant,
-    data: HashMap<String, Vec<Programme>>,
+    // Cache a failed source too, so different players and visible channels
+    // share one retry budget. Successful guides expire after 15 minutes.
+    data: Option<HashMap<String, Vec<Programme>>>,
+    retry: u64,
 }
 static CACHE: Mutex<Vec<Cache>> = Mutex::new(Vec::new());
 // Coalesce document misses, including requests for different channels in one source.
@@ -35,7 +47,7 @@ pub fn clear_cache() {
     }
 }
 fn resolve(id: i64) -> Result<Option<Identity>> {
-    let s = crate::settings::get_settings()?;
+    let s = crate::settings::guide_settings()?;
     if s.enable_xmltv != Some(true) || s.show_programmes == Some(false) {
         return Ok(None);
     }
@@ -80,30 +92,29 @@ pub async fn schedule(id: i64, from: i64, to: i64) -> Result<ProgrammeList> {
     })
 }
 fn full_enabled(full: bool) -> Result<bool> {
-    Ok(!full || crate::settings::get_settings()?.enable_full_guide != Some(false))
+    Ok(!full || crate::settings::guide_settings()?.enable_full_guide != Some(false))
 }
 fn cached(identity: &Identity) -> Result<Option<Vec<Programme>>> {
     let mut cache = CACHE
         .lock()
         .map_err(|_| anyhow!("XMLTV cache unavailable"))?;
-    cache.retain(|c| c.fetched.elapsed() < Duration::from_secs(900));
-    let hit = cache.iter().position(|c| {
-        c.identity.source == identity.source
-            && c.identity.url == identity.url
-            && c.identity.source_url == identity.source_url
-            && c.identity.updated == identity.updated
-            && c.identity.agent == identity.agent
+    // Keep a failure through its longest retry delay. It holds no listings.
+    cache.retain(|c| {
+        c.fetched.elapsed() < Duration::from_secs(if c.data.is_some() { 900 } else { 3600 })
     });
-    Ok(hit.map(|index| {
-        let entry = cache.remove(index);
-        let programmes = entry
-            .data
-            .get(&identity.epg_id)
-            .cloned()
-            .unwrap_or_default();
-        cache.push(entry);
-        programmes
-    }))
+    let hit = cache.iter().position(|c| c.identity.same_source(identity));
+    let Some(index) = hit else { return Ok(None) };
+    let entry = &cache[index];
+    let Some(data) = &entry.data else {
+        if entry.fetched.elapsed() < Duration::from_secs(entry.retry) {
+            bail!("XMLTV temporarily unavailable");
+        }
+        return Ok(None);
+    };
+    let programmes = data.get(&identity.epg_id).cloned().unwrap_or_default();
+    let entry = cache.remove(index);
+    cache.push(entry);
+    Ok(Some(programmes))
 }
 async fn load(id: i64, full: bool) -> Result<Option<Vec<Programme>>> {
     if !full_enabled(full)? {
@@ -127,29 +138,55 @@ async fn load(id: i64, full: bool) -> Result<Option<Vec<Programme>>> {
     let _permit = crate::epg::REQUESTS
         .try_acquire()
         .map_err(|_| anyhow!("EPG requests busy"))?;
-    let body = tokio::time::timeout(Duration::from_secs(8), read(&identity))
-        .await
-        .map_err(|_| anyhow!("XMLTV request timed out"))??;
-    let data = tokio::task::spawn_blocking(move || parse_compressed(&body, Utc::now().timestamp()))
-        .await
-        .map_err(|_| anyhow!("XMLTV parser unavailable"))??;
+    let result: Result<_> = async {
+        let body = tokio::time::timeout(Duration::from_secs(8), read(&identity))
+            .await
+            .map_err(|_| anyhow!("XMLTV request timed out"))??;
+        drop(_permit);
+        tokio::task::spawn_blocking(move || parse_compressed(&body, Utc::now().timestamp()))
+            .await
+            .map_err(|_| anyhow!("XMLTV parser unavailable"))?
+    }
+    .await;
     if !full_enabled(full)? || resolve(id)?.as_ref() != Some(&identity) {
         bail!("XMLTV source or settings changed");
     }
-    let result = data.get(&identity.epg_id).cloned().unwrap_or_default();
+    let (data, answer) = match result {
+        Ok(data) => {
+            let items = data.get(&identity.epg_id).cloned().unwrap_or_default();
+            (Some(data), Ok(Some(items)))
+        }
+        Err(error) => (None, Err(error)),
+    };
     let mut cache = CACHE
         .lock()
         .map_err(|_| anyhow!("XMLTV cache unavailable"))?;
+    let retry = if data.is_none() {
+        cache
+            .iter()
+            .find(|c| c.identity.same_source(&identity))
+            .map_or(60, |c| (2 * c.retry).clamp(60, 900))
+    } else {
+        0
+    };
     cache.retain(|c| c.identity.source != identity.source);
-    if cache.len() >= MAX_CACHED_SOURCES {
-        cache.remove(0);
+    // A failing source must not evict a working (potentially large) guide.
+    let mut same_kind = cache
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.data.is_some() == data.is_some());
+    if let Some((oldest, _)) = same_kind.next()
+        && same_kind.count() + 1 >= MAX_CACHED_SOURCES
+    {
+        cache.remove(oldest);
     }
     cache.push(Cache {
         identity,
         fetched: Instant::now(),
         data,
+        retry,
     });
-    Ok(Some(result))
+    answer
 }
 async fn read(identity: &Identity) -> Result<Vec<u8>> {
     if let Ok(url) = reqwest::Url::parse(&identity.url) {
@@ -162,11 +199,9 @@ async fn read(identity: &Identity) -> Result<Vec<u8>> {
         if !matches!(url.scheme(), "http" | "https") {
             bail!("XMLTV URL invalid");
         }
-        let client = reqwest::Client::builder()
-            .referer(false)
+        let client = crate::utils::provider_client(3)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::limited(3))
             .build()
             .map_err(|_| anyhow!("XMLTV client unavailable"))?;
         // Wire and decompressed payloads have separate caps.

@@ -104,9 +104,8 @@ async fn provider_limit(source: &Source) -> Option<u32> {
     url.query_pairs_mut()
         .append_pair("username", source.username.as_deref()?)
         .append_pair("password", source.password.as_deref()?);
-    let client = reqwest::Client::builder()
+    let client = crate::utils::provider_client(3)
         .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .ok()?;
     let request = client.get(url).header(

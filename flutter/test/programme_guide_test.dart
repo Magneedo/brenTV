@@ -128,6 +128,20 @@ INSERT OR REPLACE INTO settings(key,value) VALUES('refreshOnStart','false'),('sh
 
 void main() {
   tearDownAll(() async => _database?.delete(recursive: true));
+  test('busy guide slots do not block the entire source', () async {
+    final calls = <int>[];
+    final guide = ProgrammeGuide((id) async {
+      calls.add(id);
+      if (calls.length == 1) throw Exception('EPG requests busy');
+      return guideData('Available');
+    });
+    addTearDown(guide.dispose);
+    guide.setVisible([channel(1), channel(2)]);
+    guide.setActive(true);
+    await until(() => calls.length >= 3, timeout: const Duration(seconds: 5));
+    expect(calls, [1, 2, 1]);
+  });
+
   test('refresh waits for the next programme change', () {
     pb.Programme p(int start, int stop) =>
         pb.Programme(title: 'P', start: Int64(start), stop: Int64(stop));

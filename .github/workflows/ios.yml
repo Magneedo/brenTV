@@ -4,6 +4,10 @@ on:
     tags: ['*']
   workflow_dispatch:
     inputs:
+      check_swift:
+        description: Analyze Swift during the unsigned iOS build
+        type: boolean
+        default: false
       method:
         description: Signing export method (must match the provisioning profile)
         type: choice
@@ -19,13 +23,20 @@ jobs:
       SIGNING: ${{ secrets.IOS_P12_BASE64 != '' && secrets.IOS_P12_PASSWORD != '' && secrets.IOS_PROFILE_BASE64 != '' && secrets.IOS_TEAM_ID != '' }}
       EXPORT_METHOD: ${{ inputs.method || 'development' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Require an unsigned build for Swift analysis
+        if: inputs.check_swift && env.SIGNING == 'true'
+        run: |
+          echo "::error::Swift analysis requires an unsigned build"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: '1.99.1'
           targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-      - uses: subosito/flutter-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.44.4'
           channel: stable
@@ -35,6 +46,13 @@ jobs:
       - name: Resolve Flutter dependencies
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
+      # The default scanner cannot generate Flutter's Xcode configuration.
+      - name: Trace the unsigned Swift build
+        if: inputs.check_swift && env.SIGNING != 'true'
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          languages: swift
+          build-mode: manual
       - name: Build unsigned device app
         if: env.SIGNING != 'true'
         working-directory: flutter
@@ -55,12 +73,33 @@ jobs:
           cp -R "$app" "$RUNNER_TEMP/unsigned/Payload/"
           cd "$RUNNER_TEMP/unsigned"
           zip -qry "$GITHUB_WORKSPACE/brentv-unsigned.ipa" Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.SIGNING != 'true'
         with:
           name: brentv-unsigned
           path: brentv-unsigned.ipa
           if-no-files-found: error
+      - name: Analyze Swift
+        if: inputs.check_swift && env.SIGNING != 'true'
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          # Default setup handles other languages and prohibits extra uploads.
+          upload: never
+          output: ${{ runner.temp }}/swift-results
+      - name: Check Swift results
+        if: inputs.check_swift && env.SIGNING != 'true'
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, pathlib
+          folder = pathlib.Path(os.environ['RUNNER_TEMP']) / 'swift-results'
+          runs = [run for path in folder.glob('*.sarif') for run in json.loads(path.read_text())['runs']]
+          if not runs:
+              raise SystemExit('No Swift analysis was produced')
+          issues = [issue for run in runs for issue in run['results']]
+          print(f'Swift analysis completed with {len(issues)} results')
+          if issues:
+              raise SystemExit('Review Swift findings: ' + ', '.join(sorted({i['ruleId'] for i in issues})))
+          PYTHON
       - name: Install signing material
         if: env.SIGNING == 'true'
         env:
@@ -131,7 +170,7 @@ jobs:
           assert len(files) == 1, 'Expected exactly one signed IPA'
           shutil.copyfile(files[0], '../brentv-signed.ipa')
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.SIGNING_READY == 'true'
         with:
           name: brentv-signed

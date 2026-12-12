@@ -1364,6 +1364,11 @@ INSERT INTO channels(id,name,url,media_type,source_id,favorite,series_id) VALUES
       xmlServer.listen((r) async {
         requests++;
         await release.future;
+        if (r.uri.path == '/failed.xml') {
+          r.response.statusCode = 503;
+          await r.response.close();
+          return;
+        }
         final title = r.uri.path == '/guide.xml.gz'
             ? 'Exact fixture'
             : 'Second fixture';
@@ -1453,6 +1458,24 @@ INSERT INTO channels(id,name,url,media_type,source_id,favorite,series_id) VALUES
           8,
           reason: 'Waiters must recheck the master switch before HTTP',
         );
+        s.showProgrammes = true;
+        await b.updateSettings(s);
+        await sql(
+          "UPDATE sources SET epg_url='http://127.0.0.1:${xmlServer.port}/failed.xml' WHERE id=1;",
+        );
+        for (var i = 0; i < 3; i++) {
+          await expectLater(b.getNowNext(1), throwsA(anything));
+        }
+        expect(
+          requests,
+          9,
+          reason: 'Failed XMLTV refreshes share one retry delay',
+        );
+        await sql(
+          "UPDATE sources SET epg_url='http://127.0.0.1:${xmlServer.port}/guide.xml.gz' WHERE id=1;",
+        );
+        expect((await b.getNowNext(1)).now.title, 'Exact fixture');
+        expect(requests, 10);
       } finally {
         if (!release.isCompleted) release.complete();
         await xmlServer.close(force: true);

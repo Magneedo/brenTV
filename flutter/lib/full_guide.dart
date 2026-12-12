@@ -201,6 +201,9 @@ class _FullGuideState extends State<FullGuide> with WidgetsBindingObserver {
         if (_sinceStart.isRunning && wait > 0) {
           _throttle = Timer(Duration(milliseconds: wait), () {
             _throttle = null;
+            _sinceStart
+              ..stop()
+              ..reset();
             _drain();
           });
           return;

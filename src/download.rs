@@ -144,7 +144,7 @@ async fn transfer(request: &DownloadRequest, progress: &Progress) -> Result<(), 
         truncate(part, progress).await?;
         offset = 0;
     }
-    let client = reqwest::Client::builder()
+    let client = crate::utils::provider_client(10)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(request.ignore_ssl)
@@ -171,10 +171,13 @@ async fn transfer(request: &DownloadRequest, progress: &Progress) -> Result<(), 
                 get = get.header(header::IF_RANGE, v);
             }
         }
-        let mut response = tokio::time::timeout(Duration::from_secs(30), get.send())
+        let mut response = match tokio::time::timeout(Duration::from_secs(30), get.send())
             .await
             .map_err(|_| anyhow!("Timed out"))?
-            .map_err(|e| anyhow!("{}", e.without_url()))?;
+        {
+            Err(e) if e.is_redirect() => return fail(crate::utils::REDIRECT_BLOCKED),
+            result => result.map_err(crate::utils::provider_error)?,
+        };
         let headers = response.headers().clone();
         let strong = text(&headers, header::ETAG).filter(|e| !e.starts_with("W/"));
         let new_modified = text(&headers, header::LAST_MODIFIED);
@@ -454,6 +457,20 @@ mod tests {
     async fn failures_and_retries_are_told_apart() {
         let folder = tempfile::tempdir().unwrap();
         let part = folder.path().join("Movie.mkv.part");
+        let redirect: Respond = Arc::new(|_, _| {
+            (
+                "302 Found\r\nlocation: /loop\r\ncontent-length: 0\r\n".to_string(),
+                Vec::new(),
+            )
+        });
+        let (url, _) = serve(redirect).await;
+        let status = download(request("redirect", &url, &part)).await.unwrap();
+        assert_eq!(
+            status.failure.as_deref(),
+            Some(crate::utils::REDIRECT_BLOCKED)
+        );
+        assert!(!status.finished && !part.exists());
+
         let playlist: Respond = Arc::new(|_, _| {
             (
                 "200 OK\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: 7\r\n"

@@ -50,13 +50,16 @@ async fn probe(url: &str, headers: HeaderMap) -> Result<StreamVariantList> {
     let client = if let Some(client) = CLIENT.get() {
         client.clone()
     } else {
-        let client = reqwest::Client::builder()
-            .referer(false)
+        let client = crate::utils::provider_client(10)
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(http_error)?;
         CLIENT.get_or_init(|| client).clone()
     };
+    let url = Url::parse(url).map_err(|_| anyhow!("Invalid HLS URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("Invalid HLS URL");
+    }
     let mut response = client
         .get(url)
         .headers(headers)

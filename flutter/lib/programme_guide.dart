@@ -179,11 +179,16 @@ class ProgrammeGuide extends ChangeNotifier {
       entry.data = data;
       entry.fetched = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       entry.retryAt = nextRefresh(data, entry.fetched);
-    } catch (_) {
+    } catch (error) {
       if (_disposed || generation != _generation) return;
       final failedAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      entry.retryAt = failedAt + 30;
-      _sourceRetry[channel.sourceId] = failedAt + 30;
+      if (error.toString().contains('EPG requests busy') ||
+          error.toString().contains('XMLTV load busy')) {
+        entry.retryAt = failedAt + 1;
+      } else {
+        entry.retryAt = failedAt + 30;
+        _sourceRetry[channel.sourceId] = failedAt + 30;
+      }
     } finally {
       _busy = false;
       _schedule();

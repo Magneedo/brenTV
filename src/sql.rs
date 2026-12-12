@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::OnceLock;
 use std::vec;
 use std::{collections::HashMap, sync::LazyLock};
@@ -21,31 +20,56 @@ const PAGE_SIZE: u8 = 36;
 pub const DB_NAME: &str = "db_rust.sqlite";
 pub const LAST_SEEN_VERSION_KEY: &str = "last_seen_version";
 pub static DB_PATH_OVERRIDE: OnceLock<String> = OnceLock::new();
-static CONN: LazyLock<Pool<SqliteConnectionManager>> = LazyLock::new(create_connection_pool);
+static CONN: LazyLock<Result<Pool<SqliteConnectionManager>>> =
+    LazyLock::new(create_connection_pool);
 
 pub fn get_conn() -> Result<PooledConnection<SqliteConnectionManager>> {
-    CONN.get_timeout(std::time::Duration::from_secs(5))
+    CONN.as_ref()
+        .map_err(|e| anyhow!("{e}"))?
+        .get_timeout(std::time::Duration::from_secs(5))
         .context("SQLite connection pool is busy")
 }
 
-fn create_connection_pool() -> Pool<SqliteConnectionManager> {
-    let manager = SqliteConnectionManager::file(get_and_create_sqlite_db_path()).with_init(|conn| {
+fn create_connection_pool() -> Result<Pool<SqliteConnectionManager>> {
+    let manager = SqliteConnectionManager::file(database_path().context("Cannot access the private database files")?).with_init(|conn| {
         conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=16777216; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8192;")
     });
     r2d2::Pool::builder()
         .max_size(8)
         .min_idle(Some(1))
         .build(manager)
-        .unwrap()
+        .context("Cannot open the library database")
 }
 
-fn get_and_create_sqlite_db_path() -> String {
-    let mut path = PathBuf::from_str(DB_PATH_OVERRIDE.get().unwrap()).unwrap();
-    if !path.exists() {
-        std::fs::create_dir_all(&path).unwrap();
+fn database_path() -> Result<PathBuf> {
+    let dir = PathBuf::from(DB_PATH_OVERRIDE.get().context("No library directory")?);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    // Do this once, before SQLite takes any locks. Existing sidecars can
+    // contain provider credentials and predate the private file mode.
+    #[cfg(unix)]
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .create(suffix.is_empty())
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(format!("{DB_NAME}{suffix}")));
+        let file = match file {
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            file => file?,
+        };
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "Invalid database file");
+        if meta.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
     }
-    path.push(DB_NAME);
-    path.to_string_lossy().to_string()
+    Ok(dir.join(DB_NAME))
 }
 
 pub fn apply_migrations() -> Result<()> {

@@ -255,7 +255,7 @@ class LiveRelay {
   final String videoEncoder;
   final _id = 'live-${_sequence++}';
   Future<void>? _running;
-  bool _closed = false;
+  bool _closed = false, _probing = false;
 
   LiveRelay._(
     this.info,
@@ -314,6 +314,8 @@ class LiveRelay {
   /// What `ffprobe` says about the source, through the relay. Null when it
   /// cannot be read.
   Future<Map<String, dynamic>?> probe(String extension) async {
+    if (_closed) return null;
+    _probing = true;
     try {
       final raw = await invoke('probe', {
         'id': '$_id-probe',
@@ -340,6 +342,8 @@ class LiveRelay {
           : null;
     } catch (_) {
       return null;
+    } finally {
+      _probing = false;
     }
   }
 
@@ -385,6 +389,7 @@ class LiveRelay {
     List<String> arguments, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
+    if (_closed) return false;
     var ended = false;
     _running = invoke('stream', {
       'id': _id,
@@ -422,6 +427,13 @@ class LiveRelay {
       await closeRelay(info.token);
     } catch (_) {
       /* The session may already be gone. */
+    }
+    if (_probing) {
+      try {
+        await invoke('cancel', {'id': '$_id-probe'});
+      } catch (_) {
+        // The probe may already have exited.
+      }
     }
     if (_running != null) {
       try {

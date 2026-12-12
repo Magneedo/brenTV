@@ -126,13 +126,19 @@ void main() {
           'yes',
         );
       });
-      await waitUntil(() => state.exhausted as bool);
+      Future<void> expectExhausted() async {
+        await waitUntil(() => state.exhausted as bool);
+        // The native callback can set exhausted after this frame's build.
+        await tester.pump();
+        expect(state.reconnectBudget.attempts, 3);
+        expect(
+          find.text('Stream unavailable. Try another channel.'),
+          findsOneWidget,
+        );
+      }
+
+      await expectExhausted();
       debugPrint('Native failed open exhausted three retries');
-      expect(state.reconnectBudget.attempts, 3);
-      expect(
-        find.text('Stream unavailable. Try another channel.'),
-        findsOneWidget,
-      );
       final native = state.player.platform as mk.NativePlayer;
       expect(
         await tester.runAsync(() => native.getProperty('idle-active')),
@@ -170,9 +176,8 @@ void main() {
         () => state.switchFeed(Feed(channel, url!)) as Future<void>,
       );
       debugPrint('Failing feed switch returned');
-      await waitUntil(() => state.exhausted as bool);
+      await expectExhausted();
       debugPrint('Failing feed exhausted retries');
-      expect(state.reconnectBudget.attempts, 3);
       for (var n = 0; n < 30; n++) {
         await tester.pump(const Duration(milliseconds: 100));
       }

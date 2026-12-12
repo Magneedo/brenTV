@@ -495,14 +495,22 @@ class ExternalMpv {
     _feeds = feeds.where((f) => f.variant == null).toList();
     _retries = 0;
     _failedAlternates.clear();
-    // Start the stream immediately; HLS discovery can take eight seconds.
-    final discovery = _settings!.autoQualityDiscovery
-        ? loadFeeds(channel)
-        : Future.value(_feeds);
-    _discoveredChannel = _settings!.autoQualityDiscovery ? channel : null;
+    _discoveredChannel = null;
     await _load(_feeds.first);
+    if (!identical(_channel, channel) ||
+        !_settings!.autoQualityDiscovery ||
+        channel.mediaType != MediaType.livestream ||
+        channel.transient) {
+      return;
+    }
+    // On a single or unknown connection budget, use local alternates
+    // without opening a second stream just to check its HLS variants.
+    final spare =
+        (library.limits[channel.sourceId] ?? 1) >
+        library.connections(channel.sourceId);
+    if (spare) _discoveredChannel = channel;
     unawaited(
-      discovery
+      loadFeeds(channel, probeVariants: spare)
           .then((discovered) {
             if (identical(_channel, channel)) {
               _feeds = discovered.where((f) => f.variant == null).toList();
@@ -895,9 +903,7 @@ class ExternalMpv {
       }
       await _changeChannel(favorites[number - 1], siblings: favorites);
     } else if (key == 'brentv-feed-next' || key == 'brentv-feed-prev') {
-      if (_feeds.length < 2 &&
-          !_settings!.autoQualityDiscovery &&
-          !identical(_discoveredChannel, _channel)) {
+      if (_feeds.length < 2 && !identical(_discoveredChannel, _channel)) {
         final channel = _channel!;
         _discoveredChannel = channel;
         unawaited(

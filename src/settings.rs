@@ -28,6 +28,30 @@ pub const AUTO_PIP: &str = "autoPip";
 pub const START_GROUP_ID: &str = "startGroupId";
 pub const START_GROUP_NAME: &str = "startGroupName";
 
+/// Guide lookups are frequent. Leave serialized downloads and DVR jobs in SQLite.
+pub fn guide_settings() -> Result<Settings> {
+    let conn = sql::get_conn()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value FROM Settings WHERE key IN
+         ('showProgrammes','enableXmltv','enableFullGuide','enableCatchup')",
+    )?;
+    let mut result = Settings::default();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let value = row
+            .get::<_, Option<String>>(1)?
+            .and_then(|s| s.parse().ok());
+        match row.get_ref(0)?.as_str()? {
+            SHOW_PROGRAMMES => result.show_programmes = value,
+            "enableXmltv" => result.enable_xmltv = value,
+            "enableFullGuide" => result.enable_full_guide = value,
+            "enableCatchup" => result.enable_catchup = value,
+            _ => unreachable!(),
+        }
+    }
+    Ok(result)
+}
+
 pub fn get_settings() -> Result<Settings> {
     let map = sql::get_settings()?;
     fn get<T: FromStr>(map: &HashMap<String, String>, key: &str) -> Option<T> {
