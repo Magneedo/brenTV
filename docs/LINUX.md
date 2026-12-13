@@ -173,8 +173,10 @@ updates while it is playing, independently of the hidden catalog.
 Choose external mpv in Settings. The executable defaults to `mpv`; a custom
 path is supported. Reuse window keeps mpv idle between streams and uses IPC
 `loadfile replace` for fast switches. With reuse disabled, each channel
-launches its own mpv, which exits when playback ends. Quit with mpv's usual
-`q` key or close its window; the next play starts a fresh process.
+launches its own mpv, which exits when playback ends. Press `q` or Escape to
+quit playback, or close the player window. Escape cancels a pending channel
+number first. For local files and downloads, mpv remembers your position on
+this device and resumes when you reopen the same file.
 
 Hardware decoding defaults to `auto-safe`. An empty hwdec setting leaves
 mpv.conf in charge. Cache seconds sets both cache and demuxer readahead;

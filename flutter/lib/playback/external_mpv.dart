@@ -334,6 +334,9 @@ class ExternalMpv {
     ipc.events.listen((event) {
       if (identical(_ipc, ipc)) _event(event);
     });
+    if (!_settings!.numberKeySwitching) {
+      await ipc.command(['keybind', 'ESC', 'quit']);
+    }
     for (final binding in <String, String>{
       ...mpvKeyBindings,
       if (_settings!.numberKeySwitching) ...{
@@ -623,6 +626,16 @@ class ExternalMpv {
       throw StateError('Stream failed');
     }
     if (event['event'] == 'file-loaded') {
+      if (feed.channel.isLocal) {
+        // Keep mpv's resume file local to this video, even in a reused window.
+        await ipc
+            .command([
+              'set_property',
+              'file-local-options/save-position-on-quit',
+              'yes',
+            ])
+            .catchError((_) => null);
+      }
       unawaited(MediaLibrary.instance.resumePlayerRecordings());
     }
   }
@@ -830,7 +843,8 @@ class ExternalMpv {
       final digit = key.substring('brentv-number-'.length);
       if (digit == 'cancel') {
         if (_numberInput.isEmpty) {
-          await _ipc!.command(['set_property', 'fullscreen', false]);
+          await _ipc!.command(['quit']);
+          return;
         }
         _numberInput = '';
         await _osd('');
