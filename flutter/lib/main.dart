@@ -17,6 +17,7 @@ import 'package:brentv/models/view_type.dart';
 import 'package:brentv/models/node_type.dart';
 import 'package:brentv/models/node.dart';
 import 'package:brentv/models/home_manager.dart';
+import 'package:brentv/models/proto_extensions.dart';
 import 'package:brentv/models/settings.dart';
 import 'package:brentv/utils.dart';
 import 'package:brentv/native_bridge.dart' as nb;
@@ -74,16 +75,22 @@ Future<void> main() async {
       );
     }
   }
+  final startup = await Future.wait<dynamic>([
+    nb.NativeBridge.instance.getMediaState(),
+    nb.NativeBridge.instance.hasSources(),
+    Utils.hasTouchScreen(),
+  ]);
+  final mediaState = startup[0] as gen.Settings;
+  final hasSources = startup[1] as bool;
+  final hasTouchScreen = startup[2] as bool;
   await MediaLibrary.instance.initialize(
-    await nb.NativeBridge.instance.getMediaState(),
+    mediaState,
     documentsDirectory: Platform.isIOS
         ? (await getApplicationDocumentsDirectory()).path
         : null,
   );
   unawaited(AutoSyncRunner.instance.start());
-  final hasSources = await nb.NativeBridge.instance.hasSources();
-  final settings = await nb.NativeBridge.instance.getSettings();
-  final hasTouchScreen = await Utils.hasTouchScreen();
+  final settings = mediaState.toDomain();
   uiScale.value = settings.uiScalePercent;
   squareCorners.value = settings.squareCorners;
   runApp(
@@ -223,6 +230,7 @@ class MyApp extends StatelessWidget {
                 ? const TvHome()
                 : Home(
                     firstLaunch: true,
+                    initialSettings: settings,
                     refresh: settings.refreshOnStart,
                     home: HomeManager(
                       filters: Filters(viewType: settings.effectiveStartPage),

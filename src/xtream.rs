@@ -12,9 +12,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::Client;
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -36,22 +36,233 @@ static CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("HTTP client")
 });
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Flexible JSON scalar accepting an integer or string (ignoring null/other
+/// types just like `get_serde_json_string`/`get_serde_json_i64` did with `Value`),
+/// avoiding `serde_json::Value` heap allocations for 160k+ catalog entries.
+#[derive(Clone, Debug, Default)]
+enum FlexId {
+    #[default]
+    None,
+    Int(i64),
+    Str(Box<str>),
+}
+
+impl FlexId {
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            FlexId::Int(n) => Some(*n),
+            FlexId::Str(s) => s.trim().parse::<i64>().ok(),
+            FlexId::None => None,
+        }
+    }
+
+    fn write_trimmed_to(&self, out: &mut String) -> bool {
+        match self {
+            FlexId::Int(n) => {
+                let _ = write!(out, "{n}");
+                true
+            }
+            FlexId::Str(s) => {
+                out.push_str(s.trim());
+                true
+            }
+            FlexId::None => false,
+        }
+    }
+
+    fn to_trimmed_string(&self) -> Option<String> {
+        match self {
+            FlexId::Int(n) => Some(n.to_string()),
+            FlexId::Str(s) => Some(s.trim().to_owned()),
+            FlexId::None => None,
+        }
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum SeenKey {
+    Int(i64),
+    Str(String),
+}
+
+impl SeenKey {
+    fn from_flex(id: &FlexId) -> Option<Self> {
+        match id {
+            FlexId::Int(n) => Some(SeenKey::Int(*n)),
+            FlexId::Str(s) => {
+                let t = s.trim();
+                if let Ok(n) = t.parse::<i64>()
+                    && n.to_string() == t
+                {
+                    Some(SeenKey::Int(n))
+                } else {
+                    Some(SeenKey::Str(t.to_owned()))
+                }
+            }
+            FlexId::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum Ext {
+    #[default]
+    None,
+    Mp4,
+    Mkv,
+    Ts,
+    Other(Box<str>),
+}
+
+impl Ext {
+    fn as_str(&self) -> &str {
+        match self {
+            Ext::None | Ext::Ts => LIVE_STREAM_EXTENSION,
+            Ext::Mp4 => "mp4",
+            Ext::Mkv => "mkv",
+            Ext::Other(s) => s,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Ext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(match opt.as_deref() {
+            None => Ext::None,
+            Some("mp4") => Ext::Mp4,
+            Some("mkv") => Ext::Mkv,
+            Some("ts") => Ext::Ts,
+            Some(other) => Ext::Other(other.into()),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for FlexId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FlexVisitor;
+        impl<'de> de::Visitor<'de> for FlexVisitor {
+            type Value = FlexId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string, integer, or ignored JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<FlexId, E> {
+                Ok(i64::try_from(v).map(FlexId::Int).unwrap_or(FlexId::None))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::Str(v.into()))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::Str(v.into_boxed_str()))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::None)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::None)
+            }
+            fn visit_none<E>(self) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::None)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<FlexId, E> {
+                Ok(FlexId::None)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<FlexId, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(FlexId::None)
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<FlexId, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FlexId::None)
+            }
+        }
+        deserializer.deserialize_any(FlexVisitor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FlexI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for FlexI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FlexI64Visitor;
+        impl<'de> de::Visitor<'de> for FlexI64Visitor {
+            type Value = FlexI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an integer, numeric string, or ignored JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(Some(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(i64::try_from(v).ok()))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(v.trim().parse::<i64>().ok()))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<FlexI64, E> {
+                Ok(FlexI64(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<FlexI64, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(FlexI64(None))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<FlexI64, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FlexI64(None))
+            }
+        }
+        deserializer.deserialize_any(FlexI64Visitor)
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
 struct XtreamStream {
     #[serde(default)]
-    stream_id: serde_json::Value,
-    name: Option<String>,
+    stream_id: FlexId,
+    name: Option<Box<str>>,
     #[serde(default)]
-    category_id: serde_json::Value,
-    stream_icon: Option<String>,
+    category_id: FlexId,
+    stream_icon: Option<Box<str>>,
     #[serde(default)]
-    series_id: serde_json::Value,
-    cover: Option<String>,
-    container_extension: Option<String>,
+    series_id: FlexId,
+    cover: Option<Box<str>>,
     #[serde(default)]
-    tv_archive: serde_json::Value,
+    container_extension: Ext,
     #[serde(default)]
-    tv_archive_duration: serde_json::Value,
+    tv_archive: FlexI64,
+    #[serde(default)]
+    tv_archive_duration: FlexI64,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct XtreamSeries {
@@ -90,10 +301,10 @@ struct XtreamEpisode {
 struct XtreamEpisodeInfo {
     movie_image: Option<String>,
 }
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 struct XtreamCategory {
     #[serde(default)]
-    category_id: serde_json::Value,
+    category_id: FlexId,
     category_name: String,
 }
 
@@ -143,7 +354,10 @@ pub async fn get_xtream(mut source: Source, _wipe: bool) -> Result<RefreshStats>
         .collect();
     let mut conn = sql::get_conn()?;
     let tx = conn.transaction()?;
-    sql::begin_refresh(&tx)?;
+    let mut state = sql::RefreshState::begin(&tx, source_id)?;
+    let mut key_buf = String::with_capacity(32);
+    let mut url_buf = String::with_capacity(128);
+    let mut cat_id_buf = String::with_capacity(16);
     for (mt, result) in results.into_iter().enumerate() {
         let mt = mt as u8;
         let mut count = crate::generated_proto::MediaTypeStats {
@@ -153,7 +367,7 @@ pub async fn get_xtream(mut source: Source, _wipe: bool) -> Result<RefreshStats>
         };
         match result {
             None => {
-                sql::finish_type(&tx, source_id, mt)?;
+                state.finish_type(&tx, mt)?;
             }
             Some(Err(e)) => {
                 count.failed = true;
@@ -168,82 +382,199 @@ pub async fn get_xtream(mut source: Source, _wipe: bool) -> Result<RefreshStats>
                 let names: HashMap<String, String> = cats
                     .iter()
                     .filter_map(|c| {
-                        get_serde_json_string(&c.category_id)
-                            .map(|id| (id, c.category_name.trim().to_string()))
+                        c.category_id
+                            .to_trimmed_string()
+                            .map(|id| (id, c.category_name.trim().to_owned()))
                     })
                     .collect();
-                let mut category_counts: HashMap<String, u32> = HashMap::new();
+                let mut category_counts: HashMap<&str, u32> = HashMap::new();
                 let stream_count = streams.len();
-                let mut channels = Vec::with_capacity(stream_count);
-                let mut seen = std::collections::HashSet::new();
-                for (position, stream) in streams.into_iter().enumerate() {
-                    let id = match mt {
-                        media_type::SERIE => get_serde_json_string(&stream.series_id),
-                        _ => get_serde_json_string(&stream.stream_id),
+                let mut seen: HashSet<SeenKey> = HashSet::with_capacity(stream_count);
+                let mut valid_count = 0usize;
+
+                // Validate and count categories in a borrow pass before writing,
+                // avoiding a duplicate 100k-element `Vec<Channel>` allocation.
+                let origin = source.url_origin.as_deref();
+                let user = source.username.as_deref();
+                let pass = source.password.as_deref();
+                let mt_str = get_media_type_str(mt);
+                for stream in &streams {
+                    let id_field = match mt {
+                        media_type::SERIE => &stream.series_id,
+                        _ => &stream.stream_id,
                     };
-                    let Some(key) = id.map(|id| format!("{mt}:{id}")) else {
+                    let Some(seen_key) = SeenKey::from_flex(id_field) else {
                         count.failed = true;
                         count.error = Some("Provider stream is missing its identity".into());
                         break;
                     };
-                    if !seen.insert(key.clone()) {
+                    if !seen.insert(seen_key) {
                         continue;
                     }
                     count.fetched += 1;
-                    let category = get_serde_json_string(&stream.category_id)
-                        .and_then(|id| names.get(&id).cloned());
-                    if let Some(name) = &category {
-                        *category_counts.entry(name.clone()).or_default() += 1;
+                    cat_id_buf.clear();
+                    let category = if stream.category_id.write_trimmed_to(&mut cat_id_buf) {
+                        names.get(cat_id_buf.as_str()).map(String::as_str)
+                    } else {
+                        None
+                    };
+                    if let Some(name) = category {
+                        *category_counts.entry(name).or_default() += 1;
                     }
-                    if !rules.allows(mt, category.as_deref()) {
+                    if !rules.allows(mt, category) {
                         count.excluded += 1;
                         continue;
                     }
-                    match convert_xtream_live_to_channel(stream, &source, mt, category) {
-                        Ok(channel) => channels.push((channel, key, position)),
-                        Err(e) => {
+                    if !stream.name.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+                        count.failed = true;
+                        count.error = Some(crate::redact::error(&anyhow!("No name"), &secrets));
+                        break;
+                    }
+                    if mt != media_type::SERIE {
+                        if stream.stream_id.as_i64().is_none() {
                             count.failed = true;
-                            count.error = Some(crate::redact::error(&e, &secrets));
+                            count.error = Some(crate::redact::error(
+                                &anyhow!("missing stream id"),
+                                &secrets,
+                            ));
+                            break;
+                        }
+                        if origin.is_none() || user.is_none() || pass.is_none() || mt_str.is_err() {
+                            let err = if origin.is_none() {
+                                anyhow!("missing url_origin")
+                            } else if user.is_none() {
+                                anyhow!("missing username")
+                            } else if pass.is_none() {
+                                anyhow!("missing password")
+                            } else {
+                                anyhow!("Invalid stream_type")
+                            };
+                            count.failed = true;
+                            count.error = Some(crate::redact::error(&err, &secrets));
                             break;
                         }
                     }
+                    valid_count += 1;
                 }
+
                 let intentionally_empty = !cats.is_empty()
                     && cats
                         .iter()
                         .all(|c| !rules.allows(mt, Some(c.category_name.trim())));
-                if stream_count == 0
-                    && !intentionally_empty
-                    && sql::has_media_rows(&tx, source_id, mt)?
-                {
+                if stream_count == 0 && !intentionally_empty && state.has_media_rows(mt) {
                     count.failed = true;
                     count.error = Some("Provider returned an empty list".into());
                 }
-                if count.failed || (stream_count > 0 && channels.is_empty() && count.excluded == 0)
-                {
+                if count.failed || (stream_count > 0 && valid_count == 0 && count.excluded == 0) {
                     count.failed = true;
                     if count.error.is_none() {
                         count.error = Some("Provider returned no valid stream entries".into());
                     }
                 } else {
                     let categories = cats
-                        .into_iter()
+                        .iter()
                         .map(|c| {
-                            let name = c.category_name.trim().to_string();
-                            let count = rules
+                            let name = c.category_name.trim().to_owned();
+                            let cnt = rules
                                 .allows(mt, Some(&name))
-                                .then(|| category_counts.get(&name).copied().unwrap_or(0));
-                            (name, get_serde_json_string(&c.category_id), count)
+                                .then(|| category_counts.get(name.as_str()).copied().unwrap_or(0));
+                            (name, c.category_id.to_trimmed_string(), cnt)
                         })
                         .collect::<Vec<_>>();
                     sql::sync_categories(&tx, source_id, mt, &categories, false)?;
-                    let mut groups = HashMap::new();
-                    for (mut channel, key, position) in channels {
-                        sql::set_channel_group_id(&mut groups, &mut channel, &tx, &source_id)?;
-                        sql::upsert_channel(&tx, &channel, &key, position)?;
+
+                    let mut groups: HashMap<String, i64> = HashMap::new();
+                    seen.clear();
+                    let url_prefix = if mt != media_type::SERIE {
+                        Some(format!(
+                            "{}/{}/{}/{}/",
+                            origin.unwrap(),
+                            mt_str.unwrap(),
+                            user.unwrap(),
+                            pass.unwrap()
+                        ))
+                    } else {
+                        None
+                    };
+                    for (position, stream) in streams.into_iter().enumerate() {
+                        let id_field = match mt {
+                            media_type::SERIE => &stream.series_id,
+                            _ => &stream.stream_id,
+                        };
+                        let Some(seen_key) = SeenKey::from_flex(id_field) else {
+                            break;
+                        };
+                        if !seen.insert(seen_key) {
+                            continue;
+                        }
+                        key_buf.clear();
+                        let _ = write!(key_buf, "{mt}:");
+                        id_field.write_trimmed_to(&mut key_buf);
+                        cat_id_buf.clear();
+                        let category = if stream.category_id.write_trimmed_to(&mut cat_id_buf) {
+                            names.get(cat_id_buf.as_str()).map(String::as_str)
+                        } else {
+                            None
+                        };
+                        if !rules.allows(mt, category) {
+                            continue;
+                        }
+                        let name = stream.name.as_deref().unwrap().trim();
+                        let image = stream
+                            .stream_icon
+                            .as_deref()
+                            .or(stream.cover.as_deref())
+                            .map(str::trim);
+                        let group_id = sql::get_or_insert_group_cached(
+                            &mut groups,
+                            category,
+                            image,
+                            &tx,
+                            source_id,
+                            mt,
+                        )?;
+                        let stream_id = stream.stream_id.as_i64();
+                        url_buf.clear();
+                        let url_opt = if mt == media_type::SERIE {
+                            stream
+                                .series_id
+                                .write_trimmed_to(&mut url_buf)
+                                .then_some(url_buf.as_str())
+                        } else {
+                            let _ = write!(
+                                url_buf,
+                                "{}{}.{}",
+                                url_prefix.as_deref().unwrap(),
+                                stream_id.unwrap(),
+                                stream.container_extension.as_str()
+                            );
+                            Some(url_buf.as_str())
+                        };
+                        let archive_days = if stream.tv_archive.0 == Some(1) {
+                            stream
+                                .tv_archive_duration
+                                .0
+                                .and_then(|n| u32::try_from(n).ok())
+                                .filter(|n| *n > 0)
+                        } else {
+                            None
+                        };
+                        let input = sql::ChannelInput {
+                            name,
+                            group_id,
+                            image,
+                            url: url_opt,
+                            source_id,
+                            media_type: mt,
+                            stream_id,
+                            tv_archive: stream.tv_archive.0.map(|x| x == 1),
+                            archive_days,
+                            epg_id: None,
+                        };
+                        state.upsert(&tx, &input, &key_buf, position)?;
                         count.imported += 1;
                     }
-                    sql::finish_type(&tx, source_id, mt)?;
+                    state.finish_type(&tx, mt)?;
                 }
             }
         }
@@ -255,7 +586,7 @@ pub async fn get_xtream(mut source: Source, _wipe: bool) -> Result<RefreshStats>
         tx.rollback()?;
         stats.error = Some("All enabled media types failed".into());
     } else {
-        sql::finish_refresh(&tx, source_id)?;
+        state.finish_refresh(&tx)?;
         tx.commit()?;
         stats.success = true;
     }
@@ -290,7 +621,9 @@ async fn fetch_type(
                 let mut url = url.clone();
                 url.query_pairs_mut().append_pair(
                     "category_id",
-                    &get_serde_json_string(&c.category_id).context("missing category id")?,
+                    &c.category_id
+                        .to_trimmed_string()
+                        .context("missing category id")?,
                 );
                 Ok(url)
             })
@@ -319,14 +652,18 @@ pub async fn fetch_categories(source_id: i64) -> Result<CategoryList> {
     let result: Result<()> = async {
         let url = build_xtream_url(&mut source)?;
         let agent = get_user_agent_from_source(&source)?;
-        let mut fetched = Vec::new();
-        for mt in 0..3 {
-            if source.imports(mt) {
-                let cats: Vec<XtreamCategory> =
-                    get_xtream_http_data(url.clone(), actions(mt).0, &agent).await?;
-                fetched.push((mt, cats));
-            }
-        }
+        let enabled_mts: Vec<u8> = (0..3).filter(|&mt| source.imports(mt)).collect();
+        let fetched: Vec<(u8, Vec<XtreamCategory>)> =
+            futures::future::try_join_all(enabled_mts.into_iter().map(|mt| {
+                let url = url.clone();
+                let agent = &agent;
+                async move {
+                    let cats: Vec<XtreamCategory> =
+                        get_xtream_http_data(url, actions(mt).0, agent).await?;
+                    Ok::<_, anyhow::Error>((mt, cats))
+                }
+            }))
+            .await?;
         sql::do_tx(|tx| {
             for (mt, cats) in fetched {
                 // A category listing has no stream counts. Keep those measured at import.
@@ -335,7 +672,7 @@ pub async fn fetch_categories(source_id: i64) -> Result<CategoryList> {
                     .map(|c| {
                         (
                             c.category_name.trim().to_string(),
-                            get_serde_json_string(&c.category_id),
+                            c.category_id.to_trimmed_string(),
                             None,
                         )
                     })
@@ -371,7 +708,11 @@ where
         .await
         .and_then(|r| r.error_for_status())
         .map_err(crate::utils::provider_error)?;
-    let mut body = Vec::new();
+    let initial = response
+        .content_length()
+        .map(|n| (n as usize).min(crate::utils::MAX_CATALOG_BYTES))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
         anyhow::ensure!(
             body.len() + chunk.len() <= crate::utils::MAX_CATALOG_BYTES,
@@ -380,59 +721,6 @@ where
         body.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&body)?)
-}
-
-fn convert_xtream_live_to_channel(
-    stream: XtreamStream,
-    source: &Source,
-    stream_type: u8,
-    category_name: Option<String>,
-) -> Result<Channel> {
-    let stream_id = get_serde_json_i64(&stream.stream_id);
-    Ok(Channel {
-        id: None,
-        group: category_name.map(|x| x.trim().to_string()),
-        image: stream
-            .stream_icon
-            .or(stream.cover)
-            .map(|x| x.trim().to_string()),
-        media_type: stream_type,
-        name: stream
-            .name
-            .filter(|n| !n.trim().is_empty())
-            .context("No name")?
-            .trim()
-            .to_string(),
-        source_id: source.id,
-        url: if stream_type == media_type::SERIE {
-            get_serde_json_string(&stream.series_id)
-        } else {
-            Some(get_url(
-                stream_id.context("missing stream id")?.to_string(),
-                source,
-                stream_type,
-                stream.container_extension,
-            )?)
-        },
-        stream_id,
-        hidden: false,
-        archive_days: if get_serde_json_i64(&stream.tv_archive) == Some(1) {
-            get_serde_json_i64(&stream.tv_archive_duration)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0)
-        } else {
-            None
-        },
-        epg_id: None,
-        favorite: false,
-        group_id: None,
-        series_id: None,
-        tv_archive: get_serde_json_i64(&stream.tv_archive).map(|x| x == 1),
-        season_id: None,
-        episode_num: None,
-        quality: 0,
-        alt_key: None,
-    })
 }
 
 fn get_url(
@@ -447,7 +735,7 @@ fn get_url(
             .url_origin
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("missing url_origin"))?,
-        get_media_type_string(stream_type)?,
+        get_media_type_str(stream_type)?,
         source
             .username
             .as_deref()
@@ -461,11 +749,11 @@ fn get_url(
     ))
 }
 
-fn get_media_type_string(stream_type: u8) -> Result<String> {
+fn get_media_type_str(stream_type: u8) -> Result<&'static str> {
     match stream_type {
-        media_type::LIVESTREAM => Ok("live".to_string()),
-        media_type::MOVIE => Ok("movie".to_string()),
-        media_type::SERIE => Ok("series".to_string()),
+        media_type::LIVESTREAM => Ok("live"),
+        media_type::MOVIE => Ok("movie"),
+        media_type::SERIE => Ok("series"),
         _ => Err(anyhow!("Invalid stream_type")),
     }
 }

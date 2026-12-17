@@ -314,7 +314,7 @@ INSERT INTO movie_positions(channel_id,position) VALUES(101,543),(104,600);").un
         .unwrap();
     assert_eq!(adopted, 100);
     let tx = conn.transaction().unwrap();
-    sql::begin_refresh(&tx).unwrap();
+    let mut refresh = sql::RefreshState::begin(&tx, 1).unwrap();
     // Read the actual migrated upstream row, as the importer would.
     let channel = tx
         .query_row(
@@ -323,9 +323,21 @@ INSERT INTO movie_positions(channel_id,position) VALUES(101,543),(104,600);").un
             super::row_to_channel,
         )
         .unwrap();
-    assert_eq!(sql::upsert_channel(&tx, &channel, "1:10", 0).unwrap(), 100);
-    sql::finish_type(&tx, 1, 1).unwrap();
-    sql::finish_refresh(&tx, 1).unwrap();
+    let input = sql::ChannelInput {
+        name: &channel.name,
+        group_id: channel.group_id,
+        image: channel.image.as_deref(),
+        url: channel.url.as_deref(),
+        source_id: 1,
+        media_type: channel.media_type,
+        stream_id: channel.stream_id,
+        tv_archive: channel.tv_archive,
+        archive_days: channel.archive_days,
+        epg_id: channel.epg_id.as_deref(),
+    };
+    assert_eq!(refresh.upsert(&tx, &input, "1:10", 0).unwrap(), 100);
+    refresh.finish_type(&tx, 1).unwrap();
+    refresh.finish_refresh(&tx).unwrap();
     let state:(bool,i64,i64)=tx.query_row("SELECT favorite,last_watched,(SELECT position FROM movie_positions WHERE channel_id=100) FROM channels WHERE id=100",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(state, (true, 1000, 600));
     assert_eq!(
@@ -576,9 +588,6 @@ INSERT INTO movie_positions(channel_id,position) VALUES(100,24),(101,999),(102,9
     .unwrap();
     for legacy in [false, true] {
         let tx = conn.transaction().unwrap();
-        sql::begin_refresh(&tx).unwrap();
-        tx.execute("INSERT INTO refresh_seen(id) VALUES(100)", [])
-            .unwrap();
         if legacy {
             // An unrelated legacy row triggers adoption without a name match.
             tx.execute(
@@ -587,8 +596,22 @@ INSERT INTO movie_positions(channel_id,position) VALUES(100,24),(101,999),(102,9
             )
             .unwrap();
         }
-        sql::finish_type(&tx, 1, 1).unwrap();
-        sql::finish_refresh(&tx, 1).unwrap();
+        let mut refresh = sql::RefreshState::begin(&tx, 1).unwrap();
+        let input = sql::ChannelInput {
+            name: "Film",
+            group_id: None,
+            image: None,
+            url: None,
+            source_id: 1,
+            media_type: 1,
+            stream_id: None,
+            tv_archive: None,
+            archive_days: None,
+            epg_id: None,
+        };
+        assert_eq!(refresh.upsert(&tx, &input, "1:10", 0).unwrap(), 100);
+        refresh.finish_type(&tx, 1).unwrap();
+        refresh.finish_refresh(&tx).unwrap();
         let state: (i64,i64,i64) = tx.query_row("SELECT favorite,last_watched,(SELECT position FROM movie_positions WHERE channel_id=100) FROM channels WHERE id=100", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(state, (0, 12, 24));
         assert_eq!(
@@ -1209,4 +1232,176 @@ async fn provider_archive_days_require_explicit_support_and_positive_days() {
     assert_eq!(values[0], (10, Some(2)));
     assert!(values.iter().skip(1).all(|(_, days)| days.is_none()));
     sql::delete_source(sid).unwrap();
+}
+
+#[test]
+fn search_filters_order_and_like_semantics() {
+    use crate::{media_type, sort_type, types::Filters};
+    use rusqlite::params;
+    let _guard = sql::test_lock();
+    sql::test_db();
+    let (s1, s2, hidden_g, visible_g, ch_edit) = sql::do_tx(|tx| {
+        tx.execute(
+            "INSERT INTO sources(name,enabled,import_live,import_movies,import_series) VALUES ('search-s1',1,1,1,0)",
+            [],
+        )?;
+        let s1 = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO sources(name,enabled,import_live,import_movies,import_series) VALUES ('search-s2',1,1,0,1)",
+            [],
+        )?;
+        let s2 = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO groups(name,source_id,media_type,hidden) VALUES ('hidden-g',?,0,1)",
+            [s1],
+        )?;
+        let hidden_g = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO groups(name,source_id,media_type,hidden) VALUES ('visible-g',?,0,0)",
+            [s1],
+        )?;
+        let visible_g = tx.last_insert_rowid();
+        for (sid, mt, gid, pos, hidden, name) in [
+            (s1, 0, Some(visible_g), 10, 0, "Alpha News HD"),
+            (s1, 0, Some(hidden_g), 1, 0, "Hidden Group News"),
+            (s1, 0, Some(visible_g), 2, 1, "Hidden Row News"),
+            (s1, 1, None, 5, 0, "Movie Sport HD"),
+            (s1, 2, None, 3, 0, "Disabled Series News"),
+            (s2, 0, None, 4, 0, "Beta News 100%"),
+            (s2, 0, None, 6, 0, "Café News"),
+            (s2, 0, None, 7, 0, "CAFÉ News"),
+            (s2, 0, None, 8, 0, "ab"),
+        ] {
+            tx.execute(
+                "INSERT INTO channels(name,url,media_type,source_id,group_id,position,hidden,favorite) VALUES (?,'http://x/s',?,?,?,?,?,0)",
+                params![name, mt, sid, gid, pos, hidden],
+            )?;
+        }
+        let ch_edit = tx.last_insert_rowid();
+        Ok((s1, s2, hidden_g, visible_g, ch_edit))
+    })
+    .unwrap();
+
+    let base = Filters {
+        query: None,
+        source_ids: vec![s1, s2],
+        media_types: Some(vec![
+            media_type::LIVESTREAM,
+            media_type::MOVIE,
+            media_type::SERIE,
+        ]),
+        view_type: 0,
+        page: 1,
+        series_id: None,
+        group_id: None,
+        favorite_groups: false,
+        hidden_only: false,
+        include_hidden: false,
+        use_keywords: false,
+        sort: sort_type::ALPHABETICAL_ASC,
+        season: None,
+    };
+
+    // Several sources, ASCII-only case folding, hidden rows and groups, import toggles.
+    let names = |f: Filters| -> Vec<String> {
+        sql::search(f)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    };
+    assert_eq!(
+        names(Filters {
+            query: Some("news".into()),
+            ..base.clone()
+        }),
+        vec!["Alpha News HD", "Beta News 100%", "CAFÉ News", "Café News"]
+    );
+    // Descending order.
+    assert_eq!(
+        names(Filters {
+            query: Some("news".into()),
+            sort: sort_type::ALPHABETICAL_DESC,
+            ..base.clone()
+        }),
+        vec!["Café News", "CAFÉ News", "Beta News 100%", "Alpha News HD"]
+    );
+    // Provider sort order (position ASC: Beta=4, Café=6, CAFÉ=7, Alpha=10).
+    assert_eq!(
+        names(Filters {
+            query: Some("news".into()),
+            sort: sort_type::PROVIDER,
+            ..base.clone()
+        }),
+        vec!["Beta News 100%", "Café News", "CAFÉ News", "Alpha News HD"]
+    );
+    // Keywords match in any order.
+    assert_eq!(
+        names(Filters {
+            query: Some("hd sport".into()),
+            use_keywords: true,
+            ..base.clone()
+        }),
+        vec!["Movie Sport HD"]
+    );
+    assert_eq!(
+        names(Filters {
+            query: Some("ab".into()),
+            ..base.clone()
+        }),
+        vec!["ab"]
+    );
+    // Non-ASCII case sensitivity matches SQLite LIKE (only ASCII A-Z folded).
+    assert_eq!(
+        names(Filters {
+            query: Some("café".into()),
+            ..base.clone()
+        }),
+        vec!["Café News"]
+    );
+    // LIKE wildcards stay wildcards.
+    assert_eq!(
+        names(Filters {
+            query: Some("100%".into()),
+            ..base.clone()
+        }),
+        vec!["Beta News 100%"]
+    );
+    // Group filter respects hidden group.
+    assert!(
+        names(Filters {
+            query: Some("news".into()),
+            group_id: Some(hidden_g),
+            ..base.clone()
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        names(Filters {
+            query: Some("news".into()),
+            group_id: Some(visible_g),
+            ..base.clone()
+        }),
+        vec!["Alpha News HD"]
+    );
+
+    // Raw SQL edits show up in the next search.
+    sql::get_conn()
+        .unwrap()
+        .execute(
+            "UPDATE channels SET name = 'Zebra Fresh News' WHERE id = ?",
+            [ch_edit],
+        )
+        .unwrap();
+    assert_eq!(
+        names(Filters {
+            query: Some("zebra".into()),
+            ..base.clone()
+        }),
+        vec!["Zebra Fresh News"]
+    );
+
+    // Clean up test sources.
+    sql::delete_source(s1).unwrap();
+    sql::delete_source(s2).unwrap();
 }

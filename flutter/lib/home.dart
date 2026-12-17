@@ -42,6 +42,7 @@ class Home extends StatefulWidget {
 
   /// Opened on top once loaded (the start page category), so Back returns here.
   final Node? openNode;
+  final Settings? initialSettings;
   const Home({
     super.key,
     required this.home,
@@ -49,6 +50,7 @@ class Home extends StatefulWidget {
     this.firstLaunch = false,
     this.tvMode = false,
     this.openNode,
+    this.initialSettings,
   });
   @override
   State<Home> createState() => _HomeState();
@@ -182,11 +184,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> initializeAsync() async {
-    if (widget.home.filters.sourceIds == null) {
-      final sources = await NativeBridge.instance.getEnabledSourcesMinimal();
-      widget.home.filters.sourceIds = sources;
+    final sourcesFuture = widget.home.filters.sourceIds == null
+        ? NativeBridge.instance.getEnabledSourcesMinimal()
+        : null;
+    final settingsFuture = widget.initialSettings == null
+        ? NativeBridge.instance.getSettings()
+        : null;
+    if (sourcesFuture != null) {
+      widget.home.filters.sourceIds = await sourcesFuture;
     }
-    settings = await NativeBridge.instance.getSettings();
+    settings = widget.initialSettings ?? await settingsFuture!;
     if (!mounted) return;
     if (widget.home.filters.mediaTypes == null) {
       widget.home.filters.mediaTypes = settings!.getMediaTypes();
@@ -358,7 +365,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void _updateGuideVisibility() {
-    if (!_scrollController.hasClients) return;
+    if (!_scrollController.hasClients ||
+        settings?.showProgrammes != true ||
+        settings?.guideTileText != true) {
+      return;
+    }
     final header =
         _searchHeader.currentContext?.findRenderObject() as RenderBox?;
     if (header == null || !header.hasSize) return;

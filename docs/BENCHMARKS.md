@@ -6,6 +6,41 @@ so the baseline builds and `git archive` commands below can't be rerun from
 here. To measure the current tree, build `examples/bench.rs` with
 `cargo build --locked --release --example bench`.
 
+## Diff-based refresh and covering indexes · 2026-12-16
+
+Baseline `6874b06` against the change that adds diff-based refresh, schema
+migration 9 and regex-free M3U and Xtream parsing. Same `examples/bench.rs` fixture and method
+as the 2026-11-11 section: separate build targets, three alternating runs per
+fixture, medians.
+
+| Operation | M3U baseline | M3U final | Xtream baseline | Xtream final |
+| --- | ---: | ---: | ---: | ---: |
+| Import seconds | 2.282 | 0.804 | 2.131 | 0.767 |
+| Refresh seconds | 1.843 | 0.315 | 1.656 | 0.265 |
+| provider page 1 ms | 0.158 | 0.058 | 0.158 | 0.059 |
+| provider page 200 ms | 2.594 | 0.169 | 3.313 | 0.171 |
+| all page 1 ms | 0.157 | 0.055 | 0.157 | 0.056 |
+| search news ms | 4.575 | 4.472 | 4.679 | 4.450 |
+| keywords sport hd ms | 3.634 | 3.482 | 3.676 | 3.493 |
+| page 200 ms | 2.849 | 0.176 | 2.710 | 0.181 |
+| categories ms | 0.081 | 0.051 | 0.078 | 0.051 |
+| favorites ms | 0.117 | 0.076 | 0.114 | 0.075 |
+| history ms | 0.109 | 0.070 | 0.109 | 0.071 |
+| DB + WAL MiB | 78.797 | 76.199 | 66.000 | 63.992 |
+| Peak RSS MiB | 140.785 | 160.496 | 216.246 | 206.633 |
+
+Peak RSS varied by up to 45 MiB between runs of one binary. Unchanged
+refreshes now issue no row writes and skip `ANALYZE`; a first import builds
+secondary indexes after inserting. Search still scans with `LIKE`. An
+in-memory trigram index was tried and dropped: warm searches took 0.07 ms,
+but any write made the next search rebuild it (66 ms).
+
+A copy of a real 24,265-channel library migrated from version 8 to 9 and
+answered 2,112 catalog queries and 300 alternate lookups with the same rows
+as the baseline. 8 responses ordered same-named channels differently, which
+neither version defines. The queries the app can issue took 295 ms in total
+against 410 ms for the baseline.
+
 ## Optional features and desktop comparison · 2026-11-13
 
 This measures the expansion at `4d198d86ffc2a719de2e0fc7cf1fa3528acc31d8`

@@ -6,7 +6,7 @@ use quick_xml::{Reader, XmlVersion, events::Event};
 use rusqlite::OptionalExtension;
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -30,15 +30,24 @@ impl Identity {
             && self.agent == other.agent
     }
 }
+type GuideData = Arc<HashMap<String, Vec<Programme>>>;
+
 struct Cache {
     identity: Identity,
     fetched: Instant,
     // Cache a failed source too, so different players and visible channels
     // share one retry budget. Successful guides expire after 15 minutes.
-    data: Option<HashMap<String, Vec<Programme>>>,
+    data: Option<GuideData>,
     retry: u64,
 }
 static CACHE: Mutex<Vec<Cache>> = Mutex::new(Vec::new());
+static CLIENT: LazyLock<Result<reqwest::Client, ()>> = LazyLock::new(|| {
+    crate::utils::provider_client(3)
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| ())
+});
 // Coalesce document misses, including requests for different channels in one source.
 static LOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn clear_cache() {
@@ -59,42 +68,42 @@ pub fn eligible(id: i64) -> Result<bool> {
 }
 pub async fn now_next(id: i64) -> Result<NowNext> {
     let at = Utc::now().timestamp();
-    let data = load(id, false).await?;
-    let Some(mut p) = data else {
+    let Some((data, epg_id)) = load(id, false).await? else {
         return Ok(Default::default());
     };
-    p.sort_by_key(|p| p.start);
+    let p = data.get(&epg_id).map(Vec::as_slice).unwrap_or(&[]);
+    // `parse` already sorts each channel's programmes by `(start, stop)`.
+    let split = p.partition_point(|x| x.start <= at);
+    let now = p[..split].iter().rev().find(|x| at < x.stop).cloned();
+    let next = p.get(split).cloned();
     Ok(NowNext {
         supported: true,
-        now: p
-            .iter()
-            .filter(|p| p.start <= at && at < p.stop)
-            .max_by_key(|p| p.start)
-            .cloned(),
-        next: p.into_iter().find(|p| p.start > at),
+        now,
+        next,
     })
 }
 pub async fn schedule(id: i64, from: i64, to: i64) -> Result<ProgrammeList> {
     crate::epg::validate_window(from, to)?;
-    let data = load(id, true).await?;
-    Ok(match data {
-        None => Default::default(),
-        Some(p) => ProgrammeList {
-            supported: true,
-            programmes: p
-                .into_iter()
-                .filter(|p| p.start < to && p.stop > from)
-                .take(2048)
-                .collect(),
-            catchup_supported: false,
-            archive_days: 0,
-        },
+    let Some((data, epg_id)) = load(id, true).await? else {
+        return Ok(Default::default());
+    };
+    let p = data.get(&epg_id).map(Vec::as_slice).unwrap_or(&[]);
+    Ok(ProgrammeList {
+        supported: true,
+        programmes: p
+            .iter()
+            .filter(|p| p.start < to && p.stop > from)
+            .take(2048)
+            .cloned()
+            .collect(),
+        catchup_supported: false,
+        archive_days: 0,
     })
 }
 fn full_enabled(full: bool) -> Result<bool> {
     Ok(!full || crate::settings::guide_settings()?.enable_full_guide != Some(false))
 }
-fn cached(identity: &Identity) -> Result<Option<Vec<Programme>>> {
+fn cached(identity: &Identity) -> Result<Option<GuideData>> {
     let mut cache = CACHE
         .lock()
         .map_err(|_| anyhow!("XMLTV cache unavailable"))?;
@@ -111,20 +120,20 @@ fn cached(identity: &Identity) -> Result<Option<Vec<Programme>>> {
         }
         return Ok(None);
     };
-    let programmes = data.get(&identity.epg_id).cloned().unwrap_or_default();
+    let data = Arc::clone(data);
     let entry = cache.remove(index);
     cache.push(entry);
-    Ok(Some(programmes))
+    Ok(Some(data))
 }
-async fn load(id: i64, full: bool) -> Result<Option<Vec<Programme>>> {
+async fn load(id: i64, full: bool) -> Result<Option<(GuideData, String)>> {
     if !full_enabled(full)? {
         return Ok(None);
     }
     let Some(identity) = resolve(id)? else {
         return Ok(None);
     };
-    if let Some(programmes) = cached(&identity)? {
-        return Ok(Some(programmes));
+    if let Some(data) = cached(&identity)? {
+        return Ok(Some((data, identity.epg_id)));
     }
     let _load = tokio::time::timeout(Duration::from_secs(8), LOAD.lock())
         .await
@@ -132,8 +141,8 @@ async fn load(id: i64, full: bool) -> Result<Option<Vec<Programme>>> {
     if !full_enabled(full)? || resolve(id)?.as_ref() != Some(&identity) {
         bail!("XMLTV source or settings changed");
     }
-    if let Some(programmes) = cached(&identity)? {
-        return Ok(Some(programmes));
+    if let Some(data) = cached(&identity)? {
+        return Ok(Some((data, identity.epg_id)));
     }
     let _permit = crate::epg::REQUESTS
         .try_acquire()
@@ -153,8 +162,11 @@ async fn load(id: i64, full: bool) -> Result<Option<Vec<Programme>>> {
     }
     let (data, answer) = match result {
         Ok(data) => {
-            let items = data.get(&identity.epg_id).cloned().unwrap_or_default();
-            (Some(data), Ok(Some(items)))
+            let arc = Arc::new(data);
+            (
+                Some(Arc::clone(&arc)),
+                Ok(Some((arc, identity.epg_id.clone()))),
+            )
         }
         Err(error) => (None, Err(error)),
     };
@@ -199,10 +211,8 @@ async fn read(identity: &Identity) -> Result<Vec<u8>> {
         if !matches!(url.scheme(), "http" | "https") {
             bail!("XMLTV URL invalid");
         }
-        let client = crate::utils::provider_client(3)
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(8))
-            .build()
+        let client = CLIENT
+            .as_ref()
             .map_err(|_| anyhow!("XMLTV client unavailable"))?;
         // Wire and decompressed payloads have separate caps.
         let mut response = client
@@ -261,14 +271,95 @@ async fn read_file(path: std::path::PathBuf) -> Result<Vec<u8>> {
     }
     Ok(body)
 }
+fn digits(b: &[u8]) -> Option<i64> {
+    let mut n = 0i64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as i64;
+    }
+    Some(n)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || day < 1 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses the usual `YYYYMMDDhhmmss +zzzz` shape directly; anything else
+/// (no space, `+zz:zz`, padding) goes through chrono as before.
 fn timestamp(s: &str) -> Option<i64> {
-    DateTime::parse_from_str(s, "%Y%m%d%H%M%S %z")
-        .map(|d| d.timestamp())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(s, "%Y%m%d%H%M%S").map(|d| d.and_utc().timestamp())
-        })
-        .ok()
-        .filter(|t| *t >= 0)
+    fast_timestamp(s).or_else(|| {
+        DateTime::parse_from_str(s, "%Y%m%d%H%M%S %z")
+            .map(|d| d.timestamp())
+            .or_else(|_| {
+                NaiveDateTime::parse_from_str(s, "%Y%m%d%H%M%S").map(|d| d.and_utc().timestamp())
+            })
+            .ok()
+            .filter(|t| *t >= 0)
+    })
+}
+fn fast_timestamp(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 14 && b.len() != 20 {
+        return None;
+    }
+    let year = digits(&b[0..4])?;
+    let month = digits(&b[4..6])?;
+    let day = digits(&b[6..8])?;
+    let hour = digits(&b[8..10])?;
+    let min = digits(&b[10..12])?;
+    let sec = digits(&b[12..14])?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let sec = sec.min(59);
+    let offset = if b.len() == 20 {
+        if b[14] != b' ' {
+            return None;
+        }
+        let sign = match b[15] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        let tz_h = digits(&b[16..18])?;
+        let tz_m = digits(&b[18..20])?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
+    let days = days_from_civil(year, month, day)?;
+    let ts = days * 86_400 + hour * 3600 + min * 60 + sec - offset;
+    (ts >= 0).then_some(ts)
 }
 fn parse_compressed(body: &[u8], now: i64) -> Result<HashMap<String, Vec<Programme>>> {
     if body.len() > MAX_BYTES {
@@ -499,5 +590,49 @@ mod tests {
                 .to_string(),
             "XMLTV decoded document too large"
         );
+    }
+    #[test]
+    fn fast_timestamp_matches_chrono() {
+        let ref_ts = |s: &str| -> Option<i64> {
+            DateTime::parse_from_str(s, "%Y%m%d%H%M%S %z")
+                .map(|d| d.timestamp())
+                .or_else(|_| {
+                    NaiveDateTime::parse_from_str(s, "%Y%m%d%H%M%S")
+                        .map(|d| d.and_utc().timestamp())
+                })
+                .ok()
+                .filter(|t| *t >= 0)
+        };
+        for sample in [
+            "19700101000000 +0000",
+            "19700101000000",
+            "19691231235959 +0000",
+            "20000229123045 +0000",
+            "19000229123045 +0000",
+            "20240229235959 -0530",
+            "20250229120000 +0000",
+            "20261231235959 +1400",
+            "20260101000000 -1200",
+            "20260101240000 +0000",
+            "20260101006000 +0000",
+            "20260101000060 +0000",
+            "20260101000000 +2400",
+            "20260101000000 +0060",
+            "20260001000000",
+            "20261301000000",
+            "bad",
+            "",
+            "20260101000000+0000",
+            "20260101000000  +0000",
+            "20260101000000 +05:30",
+            " 20260101000000 +0000",
+            "2026010100000 +0000",
+        ] {
+            let expected = ref_ts(sample);
+            assert_eq!(timestamp(sample), expected, "mismatch for {sample:?}");
+            if let Some(fast) = fast_timestamp(sample) {
+                assert_eq!(Some(fast), expected, "fast mismatch for {sample:?}");
+            }
+        }
     }
 }

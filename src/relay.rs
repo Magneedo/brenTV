@@ -127,79 +127,103 @@ fn stream_codec(kind: u8, descriptors: &[u8]) -> Option<(bool, &'static str)> {
     })
 }
 
-/// Reads the first program's map from transport-stream bytes. `None` until
-/// both tables have been seen in full, or if this is not a transport stream.
-pub fn program(data: &[u8]) -> Option<Program> {
-    // Packets are 188 bytes apart, each starting with 0x47.
-    let start = (0..PACKET.min(data.len()))
-        .find(|&offset| (0..5).all(|n| data.get(offset + n * PACKET) == Some(&0x47)))?;
-    let mut map_pid = None;
-    let mut section: Vec<u8> = Vec::new();
-    let mut collecting = false;
-    for packet in data[start..].as_chunks::<PACKET>().0 {
-        if packet[0] != 0x47 {
-            continue;
-        }
-        let pid = ((packet[1] as u16 & 0x1f) << 8) | packet[2] as u16;
-        let starts = packet[1] & 0x40 != 0;
-        let mut payload = match (packet[3] >> 4) & 3 {
-            1 => &packet[4..],
-            3 => packet.get(5 + packet[4] as usize..)?,
-            _ => continue,
-        };
-        if pid != 0 && Some(pid) != map_pid {
-            continue;
-        }
-        if starts {
-            let pointer = *payload.first()? as usize;
-            payload = payload.get(1 + pointer..)?;
-            section.clear();
-            collecting = true;
-        } else if !collecting {
-            continue;
-        }
-        section.extend_from_slice(payload);
-        if section.len() < 3 {
-            continue;
-        }
-        let length = 3 + (((section[1] as usize & 0x0f) << 8) | section[2] as usize);
-        if section.len() < length {
-            continue;
-        }
-        collecting = false;
-        let table = &section[..length];
-        if pid == 0 && table[0] == 0x00 {
-            // Program association: (program number, map PID) pairs after an
-            // 8-byte header, before a 4-byte checksum. Program 0 is the NIT.
-            for entry in table.get(8..length.checked_sub(4)?)?.as_chunks::<4>().0 {
-                if entry[0] != 0 || entry[1] != 0 {
-                    map_pid = Some(((entry[2] as u16 & 0x1f) << 8) | entry[3] as u16);
-                    break;
-                }
+/// Incremental MPEG-TS PAT/PMT probe so chunked reads stay O(N).
+#[derive(Default)]
+struct TsProbe {
+    start: Option<usize>,
+    cursor: usize,
+    map_pid: Option<u16>,
+    section: Vec<u8>,
+    collecting: bool,
+}
+
+impl TsProbe {
+    fn feed(&mut self, data: &[u8]) -> Option<Program> {
+        let start = match self.start {
+            Some(s) => s,
+            None => {
+                let s = (0..PACKET.min(data.len()))
+                    .find(|&offset| (0..5).all(|n| data.get(offset + n * PACKET) == Some(&0x47)))?;
+                self.start = Some(s);
+                self.cursor = s;
+                s
             }
-        } else if Some(pid) == map_pid && table[0] == 0x02 {
-            let info = ((*table.get(10)? as usize & 0x0f) << 8) | *table.get(11)? as usize;
-            let mut entries = table.get(12 + info..length.checked_sub(4)?)?;
-            let mut found = Program::default();
-            while entries.len() >= 5 {
-                let size = ((entries[3] as usize & 0x0f) << 8) | entries[4] as usize;
-                let descriptors = entries.get(5..5 + size)?;
-                if let Some((video, codec)) = stream_codec(entries[0], descriptors) {
-                    let slot = if video {
-                        &mut found.video
-                    } else {
-                        &mut found.audio
-                    };
-                    if slot.is_empty() {
-                        *slot = codec.to_string();
+        };
+        let _ = start;
+        while self.cursor + PACKET <= data.len() {
+            let packet = &data[self.cursor..self.cursor + PACKET];
+            self.cursor += PACKET;
+            if packet[0] != 0x47 {
+                continue;
+            }
+            let pid = ((packet[1] as u16 & 0x1f) << 8) | packet[2] as u16;
+            let starts = packet[1] & 0x40 != 0;
+            let mut payload = match (packet[3] >> 4) & 3 {
+                1 => &packet[4..],
+                3 => packet.get(5 + packet[4] as usize..)?,
+                _ => continue,
+            };
+            if pid != 0 && Some(pid) != self.map_pid {
+                continue;
+            }
+            if starts {
+                let pointer = *payload.first()? as usize;
+                payload = payload.get(1 + pointer..)?;
+                self.section.clear();
+                self.collecting = true;
+            } else if !self.collecting {
+                continue;
+            }
+            self.section.extend_from_slice(payload);
+            if self.section.len() < 3 {
+                continue;
+            }
+            let length = 3 + (((self.section[1] as usize & 0x0f) << 8) | self.section[2] as usize);
+            if self.section.len() < length {
+                continue;
+            }
+            self.collecting = false;
+            let table = &self.section[..length];
+            if pid == 0 && table[0] == 0x00 {
+                // Program association: (program number, map PID) pairs after an
+                // 8-byte header, before a 4-byte checksum. Program 0 is the NIT.
+                for entry in table.get(8..length.checked_sub(4)?)?.as_chunks::<4>().0 {
+                    if entry[0] != 0 || entry[1] != 0 {
+                        self.map_pid = Some(((entry[2] as u16 & 0x1f) << 8) | entry[3] as u16);
+                        break;
                     }
                 }
-                entries = &entries[5 + size..];
+            } else if Some(pid) == self.map_pid && table[0] == 0x02 {
+                let info = ((*table.get(10)? as usize & 0x0f) << 8) | *table.get(11)? as usize;
+                let mut entries = table.get(12 + info..length.checked_sub(4)?)?;
+                let mut found = Program::default();
+                while entries.len() >= 5 {
+                    let size = ((entries[3] as usize & 0x0f) << 8) | entries[4] as usize;
+                    let descriptors = entries.get(5..5 + size)?;
+                    if let Some((video, codec)) = stream_codec(entries[0], descriptors) {
+                        let slot = if video {
+                            &mut found.video
+                        } else {
+                            &mut found.audio
+                        };
+                        if slot.is_empty() {
+                            *slot = codec.to_string();
+                        }
+                    }
+                    entries = &entries[5 + size..];
+                }
+                return Some(found);
             }
-            return Some(found);
         }
+        None
     }
-    None
+}
+
+/// Reads the first program's map from transport-stream bytes. `None` until
+/// both tables have been seen in full, or if this is not a transport stream.
+#[cfg(test)]
+pub fn program(data: &[u8]) -> Option<Program> {
+    TsProbe::default().feed(data)
 }
 
 async fn port() -> Result<u16> {
@@ -234,6 +258,7 @@ pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
     if !request.seekable {
         let mut response = connect(&client, &request, None).await?;
         let mut head = Vec::new();
+        let mut probe = TsProbe::default();
         let mut map = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while map.is_none() && head.len() < PROBE_BYTES {
@@ -241,7 +266,7 @@ pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
                 Ok(Ok(Some(chunk))) => head.extend_from_slice(&chunk),
                 _ => break,
             }
-            map = program(&head);
+            map = probe.feed(&head);
         }
         found = map.unwrap_or_default();
         input = Some((response, head));
@@ -836,5 +861,31 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 206") && head.to_lowercase().contains("bytes 4-9/10"));
         assert_eq!(body, b"456789");
         close(&info.token);
+    }
+
+    #[test]
+    fn incremental_probe_matches_chunked() {
+        let data = stream(&[(0x24, &[]), (0x0f, &[])]);
+        let expected = program(&data).unwrap();
+        for chunk_size in [1usize, 7, 100, 188, 500] {
+            let mut probe = TsProbe::default();
+            let mut buf = Vec::new();
+            let mut found = None;
+            for chunk in data.chunks(chunk_size) {
+                buf.extend_from_slice(chunk);
+                if let Some(p) = probe.feed(&buf) {
+                    found = Some(p);
+                    break;
+                }
+            }
+            assert_eq!(
+                found,
+                Some(Program {
+                    video: expected.video.clone(),
+                    audio: expected.audio.clone()
+                }),
+                "chunk_size={chunk_size}"
+            );
+        }
     }
 }

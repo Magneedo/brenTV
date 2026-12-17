@@ -131,12 +131,13 @@ either.
 - `channels.ext_key` + `channels.position`: the provider's identity for a row
   and its order in the provider's list. Exact formats: Xtream live/movie
   `"<media_type>:<stream_id>"`, Xtream series `"2:<series_id>"`, M3U
-  `"<url>\t<name>"`; episodes use `episode:<series_id>:<episode_id>`. Refresh upserts with
-  `ON CONFLICT (source_id, ext_key) WHERE ext_key IS NOT NULL` (the partial
-  index needs the predicate) and deletes rows of refreshed types that
-  disappeared, so channel ids, favorites, history and movie positions
-  survive refreshes without name matching. Migration 2 backfills these keys
-  for upstream rows (duplicates stay NULL); on the first refresh, NULL-key
+  `"<url>\t<name>"`; episodes use `episode:<series_id>:<episode_id>`. Catalog
+  refresh loads the source's keys with a fingerprint of each row, writes only
+  new or changed rows, and deletes rows of refreshed types that disappeared.
+  Episodes upsert with `ON CONFLICT (source_id, ext_key) WHERE ext_key IS NOT
+  NULL` (the partial index needs the predicate). Channel ids, favorites,
+  history and movie positions survive refreshes without name matching.
+  Migration 2 backfills these keys for upstream rows (duplicates stay NULL); on the first refresh, NULL-key
   catalog rows that weren't adopted hand their favorite/history/position to the new
   row with the same (name, media type) and are deleted. "Provider" sort uses
   `position` (backfilled from id).
@@ -188,7 +189,7 @@ either.
    the iOS mpv binary dependency and native-player switch are removed.
 8. **Performance.** WAL, prepared statements, batched writes, bounded idle connection pooling, indexes for the
    real query shapes; measured by `cargo run --release --example bench`
-   before and after (docs/BENCHMARKS.md). Unchanged upserts skip secondary-index rewrites; ordered source indexes cover pagination without sorting the full catalog.
+   before and after (docs/BENCHMARKS.md). Unchanged rows cause no writes and unchanged refreshes skip `ANALYZE`; a first import builds secondary indexes after inserting. Partial indexes on visible rows carry the filter columns, so pagination neither sorts the catalog nor reads skipped rows from the table.
 9. **Refresh.** One transaction per source. Cached episodes retain IDs, favorites, history and positions; catalog refresh marks them stale, and opening the series refreshes its metadata transactionally by provider identity. A media type whose fetch fails
    keeps its previous rows; the refresh fails only when every enabled type
    fails (rollback). Importers return `RefreshStats` either way (a total

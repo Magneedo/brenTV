@@ -193,16 +193,31 @@ fn timestamp(value: &Value) -> Result<i64> {
 }
 
 pub(crate) fn normalize(title: &str) -> String {
-    title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(256)
-        .collect()
+    let mut out = String::with_capacity(title.len().min(256));
+    let mut chars = 0usize;
+    let mut need_space = false;
+    for c in title.chars() {
+        if c.is_control() || c.is_whitespace() {
+            if !out.is_empty() {
+                need_space = true;
+            }
+            continue;
+        }
+        if need_space {
+            if chars >= 256 {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            need_space = false;
+        }
+        if chars >= 256 {
+            break;
+        }
+        out.push(c);
+        chars += 1;
+    }
+    out
 }
 
 fn title(raw: &str) -> String {
@@ -225,6 +240,10 @@ fn title(raw: &str) -> String {
 
 fn parse_list(body: &[u8], limit: usize) -> Result<Vec<Programme>> {
     let value: Value = serde_json::from_slice(body).map_err(|_| anyhow!("EPG response invalid"))?;
+    parse_value(&value, limit)
+}
+
+fn parse_value(value: &Value, limit: usize) -> Result<Vec<Programme>> {
     if value.get("error").is_some()
         || value.get("user_info").and_then(|u| u.get("auth")) == Some(&Value::from(0))
     {
@@ -237,7 +256,7 @@ fn parse_list(body: &[u8], limit: usize) -> Result<Vec<Programme>> {
     if listings.len() > limit {
         bail!("EPG too many listings");
     }
-    let mut programmes = Vec::new();
+    let mut programmes = Vec::with_capacity(listings.len());
     for entry in listings {
         let start = timestamp(&entry["start_timestamp"])?;
         let stop = timestamp(&entry["stop_timestamp"])?;
@@ -729,7 +748,7 @@ pub async fn get_catchup(id: i64, start: i64, stop: i64) -> Result<crate::types:
     // timezone from the device or formatting the UTC timestamp as local time.
     let values: Value =
         serde_json::from_slice(&body).map_err(|_| anyhow!("EPG response invalid"))?;
-    parse_list(&body, 2048)?;
+    parse_value(&values, 2048)?;
     let local = values["epg_listings"]
         .as_array()
         .and_then(|rows| {

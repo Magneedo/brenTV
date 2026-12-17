@@ -153,66 +153,251 @@ pub(crate) fn open(
 
 // Use the same provider identity on both machines, never a local SQLite ID.
 // For file playlists use the configured source name instead of the device path.
-fn visit(
+fn push_json_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if i > start {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+fn push_json_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => push_json_str(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+fn push_json_opt_i64(out: &mut Vec<u8>, v: Option<i64>) {
+    use std::io::Write;
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+struct SourceMeta {
+    prefix: Vec<u8>,
+}
+
+fn load_source_meta(tx: &Transaction) -> Result<HashMap<i64, SourceMeta>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT id, source_type, CASE WHEN source_type=0 THEN name ELSE url END, username FROM sources",
+    )?;
+    let mut map = HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let st: Option<i64> = r.get(1)?;
+        let loc: Option<String> = r.get(2)?;
+        let user: Option<String> = r.get(3)?;
+        let mut prefix = Vec::with_capacity(64);
+        prefix.push(b'[');
+        push_json_opt_i64(&mut prefix, st);
+        prefix.push(b',');
+        push_json_opt_str(&mut prefix, loc.as_deref());
+        prefix.push(b',');
+        push_json_opt_str(&mut prefix, user.as_deref());
+        prefix.push(b',');
+        map.insert(id, SourceMeta { prefix });
+    }
+    Ok(map)
+}
+
+fn visit_tags(
     tx: &Transaction,
     code: &[u8; 16],
     export: bool,
-    mut row: impl FnMut(String, bool, i64, Entry),
+    mut row: impl FnMut([u8; 32], bool, i64, Entry),
 ) -> Result<()> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let secret = key(code, b"brenTV catalog v1");
     let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_ref());
-    // The partial index and positions table are small even for very large
-    // catalogs. Only a merge needs to consider previously untouched items.
-    let active = if export {
-        "WHERE c.id IN (
-            SELECT id FROM channels WHERE favorite>0 OR last_watched IS NOT NULL
-              OR favorite_at IS NOT NULL OR unwatched_at IS NOT NULL
-            UNION SELECT channel_id FROM movie_positions WHERE position>0 OR updated_at IS NOT NULL)"
-    } else {
-        ""
-    };
-    let mut stmt = tx.prepare_cached(&format!(
-        "WITH items(kind,id,source_id,mt,item,fav,watched,seconds,fav_at,unwatched,position_at) AS (
-         SELECT 0,c.id,c.source_id,c.media_type,
-           c.ext_key,
-           c.favorite,c.last_watched,p.position,c.favorite_at,c.unwatched_at,p.updated_at
-         FROM channels c LEFT JOIN movie_positions p ON p.channel_id=c.id
-         {active}
-         UNION ALL SELECT 1,id,source_id,media_type,name,favorite,NULL,NULL,favorite_at,NULL,NULL
-         FROM groups WHERE NOT ?1 OR favorite>0 OR favorite_at IS NOT NULL)
-         SELECT i.kind,i.id,COALESCE(i.fav,0),i.watched,i.seconds,i.fav_at,i.unwatched,i.position_at,
-            json_array(s.source_type, CASE WHEN s.source_type=0 THEN s.name ELSE s.url END,
-              s.username,i.kind,i.mt,i.item)
-         FROM items i JOIN sources s ON s.id=i.source_id
-         WHERE i.item IS NOT NULL AND i.item!=''",
-    ))?;
-    let mut rows = stmt.query([export])?;
-    while let Some(r) = rows.next()? {
-        let tag = hmac::sign(&mac, r.get_ref(8)?.as_str()?.as_bytes());
-        row(
-            URL_SAFE_NO_PAD.encode(tag),
-            r.get(0)?,
-            r.get(1)?,
-            Entry {
-                favorite: r.get(2)?,
-                watched: r.get(3)?,
-                seconds: r.get(4)?,
-                favorite_at: r.get(5)?,
-                unwatched: r.get(6)?,
-                position_at: r.get(7)?,
-            },
-        );
+    let sources = load_source_meta(tx)?;
+    if sources.is_empty() {
+        return Ok(());
     }
+
+    // Load saved movie positions once (typically small) to avoid joining 160k rows.
+    let mut positions: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
+    {
+        let mut pstmt =
+            tx.prepare_cached("SELECT channel_id, position, updated_at FROM movie_positions")?;
+        let mut prows = pstmt.query([])?;
+        while let Some(r) = prows.next()? {
+            if let Some(cid) = r.get::<_, Option<i64>>(0)? {
+                positions.insert(cid, (r.get(1)?, r.get(2)?));
+            }
+        }
+    }
+
+    // Cache pre-hashed HMAC contexts per `(source_id, kind, media_type)` so the
+    // hot loop only hashes the item string + closing `]`.
+    let mut ctx_cache: HashMap<(i64, u8, Option<i64>), hmac::Context> = HashMap::new();
+    let mut item_buf: Vec<u8> = Vec::with_capacity(128);
+
+    let sign_item = |ctx_cache: &mut HashMap<(i64, u8, Option<i64>), hmac::Context>,
+                     item_buf: &mut Vec<u8>,
+                     source_id: i64,
+                     kind: u8,
+                     mt: Option<i64>,
+                     item: &str|
+     -> Option<[u8; 32]> {
+        let base_ctx = match ctx_cache.get(&(source_id, kind, mt)) {
+            Some(c) => c,
+            None => {
+                let meta = sources.get(&source_id)?;
+                let mut hdr = meta.prefix.clone();
+                hdr.push(b'0' + kind);
+                hdr.push(b',');
+                push_json_opt_i64(&mut hdr, mt);
+                hdr.push(b',');
+                let mut ctx = hmac::Context::with_key(&mac);
+                ctx.update(&hdr);
+                ctx_cache.entry((source_id, kind, mt)).or_insert(ctx)
+            }
+        };
+        item_buf.clear();
+        push_json_str(item_buf, item);
+        item_buf.push(b']');
+        let mut ctx = base_ctx.clone();
+        ctx.update(item_buf);
+        let tag = ctx.sign();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        Some(out)
+    };
+
+    // Channels
+    let channel_sql = if export {
+        "SELECT id, source_id, media_type, ext_key, COALESCE(favorite,0), last_watched, favorite_at, unwatched_at
+         FROM channels
+         WHERE ext_key IS NOT NULL AND ext_key != ''
+           AND id IN (
+             SELECT id FROM channels WHERE favorite>0 OR last_watched IS NOT NULL
+               OR favorite_at IS NOT NULL OR unwatched_at IS NOT NULL
+             UNION SELECT channel_id FROM movie_positions WHERE position>0 OR updated_at IS NOT NULL)"
+    } else {
+        "SELECT id, source_id, media_type, ext_key, COALESCE(favorite,0), last_watched, favorite_at, unwatched_at
+         FROM channels
+         WHERE ext_key IS NOT NULL AND ext_key != ''"
+    };
+    {
+        let mut stmt = tx.prepare_cached(channel_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let Some(source_id) = r.get::<_, Option<i64>>(1)? else {
+                continue;
+            };
+            let mt: Option<i64> = r.get(2)?;
+            let item = r.get_ref(3)?.as_str()?;
+            let Some(tag) = sign_item(&mut ctx_cache, &mut item_buf, source_id, 0, mt, item) else {
+                continue;
+            };
+            let (seconds, position_at) = positions.get(&id).copied().unwrap_or((None, None));
+            row(
+                tag,
+                false,
+                id,
+                Entry {
+                    favorite: r.get(4)?,
+                    watched: r.get(5)?,
+                    seconds,
+                    favorite_at: r.get(6)?,
+                    unwatched: r.get(7)?,
+                    position_at,
+                },
+            );
+        }
+    }
+
+    // Groups
+    let group_sql = if export {
+        "SELECT id, source_id, media_type, name, COALESCE(favorite,0), favorite_at
+         FROM groups
+         WHERE name IS NOT NULL AND name != '' AND (favorite>0 OR favorite_at IS NOT NULL)"
+    } else {
+        "SELECT id, source_id, media_type, name, COALESCE(favorite,0), favorite_at
+         FROM groups
+         WHERE name IS NOT NULL AND name != ''"
+    };
+    {
+        let mut stmt = tx.prepare_cached(group_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let Some(source_id) = r.get::<_, Option<i64>>(1)? else {
+                continue;
+            };
+            let mt: Option<i64> = r.get(2)?;
+            let item = r.get_ref(3)?.as_str()?;
+            let Some(tag) = sign_item(&mut ctx_cache, &mut item_buf, source_id, 1, mt, item) else {
+                continue;
+            };
+            row(
+                tag,
+                true,
+                id,
+                Entry {
+                    favorite: r.get(4)?,
+                    watched: None,
+                    seconds: None,
+                    favorite_at: r.get(5)?,
+                    unwatched: None,
+                    position_at: None,
+                },
+            );
+        }
+    }
+
     Ok(())
 }
 
 /// This device's shareable activity. Ambiguous identities are left out.
 pub(crate) fn snapshot(tx: &Transaction, code: &[u8; 16]) -> Result<State> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let mut rows = BTreeMap::new();
     let cutoff = chrono::Utc::now().timestamp() + 86400;
-    visit(tx, code, true, |k, _, _, mut e| {
+    visit_tags(tx, code, true, |tag, _, _, mut e| {
         e.limit_dates(cutoff);
+        let k = URL_SAFE_NO_PAD.encode(tag);
         rows.entry(k).and_modify(|v| *v = None).or_insert(Some(e));
     })?;
     Ok(rows
@@ -253,22 +438,51 @@ pub(crate) fn merge(
     state: &State,
     apply: bool,
 ) -> Result<SyncFile> {
-    let mut hits = BTreeMap::new();
-    let mut history_keys = HashMap::new();
-    visit(tx, code, false, |k, group, id, local| {
-        let remote = state.get(&k);
-        if apply
-            && !group
-            && (local.watched.is_some() || remote.is_some_and(|e| e.watched.is_some()))
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    if state.is_empty() {
+        return Ok(SyncFile {
+            total: 0,
+            ..Default::default()
+        });
+    }
+    // Pre-decode remote Base64 keys once so the catalog scan matches raw 32-byte tags
+    // with zero Base64 encoding or String allocations per non-matching row.
+    let mut remote_by_tag: HashMap<[u8; 32], (&String, &Entry)> =
+        HashMap::with_capacity(state.len());
+    for (k, entry) in state {
+        if let Ok(raw) = URL_SAFE_NO_PAD.decode(k)
+            && raw.len() == 32
         {
-            history_keys.insert(id, k.clone());
+            let mut tag = [0u8; 32];
+            tag.copy_from_slice(&raw);
+            // Verify canonical round-trip so non-canonical Base64 never matches.
+            if URL_SAFE_NO_PAD.encode(tag) == *k {
+                remote_by_tag.insert(tag, (k, entry));
+            }
         }
-        if remote.is_some() {
-            hits.entry(k)
-                .and_modify(|h| *h = None)
-                .or_insert(Some((group, id, local)));
-        }
-    })?;
+    }
+    let mut hits: HashMap<&str, Option<(bool, i64, Entry)>> = HashMap::new();
+    let mut history_keys = HashMap::new();
+    if !remote_by_tag.is_empty() {
+        visit_tags(tx, code, false, |tag, group, id, local| {
+            let remote = remote_by_tag.get(&tag);
+            if apply
+                && !group
+                && (local.watched.is_some() || remote.is_some_and(|(_, e)| e.watched.is_some()))
+            {
+                let key = match remote {
+                    Some((k, _)) => (*k).clone(),
+                    None => URL_SAFE_NO_PAD.encode(tag),
+                };
+                history_keys.insert(id, key);
+            }
+            if let Some((k, _)) = remote {
+                hits.entry(k.as_str())
+                    .and_modify(|h| *h = None)
+                    .or_insert(Some((group, id, local)));
+            }
+        })?;
+    }
     let mut result = SyncFile {
         total: state.len() as u32,
         ..Default::default()
@@ -277,7 +491,7 @@ pub(crate) fn merge(
     let cutoff = chrono::Utc::now().timestamp() + 86400;
     for (k, remote) in state {
         // Ambiguous matches stay local.
-        let Some(Some((group, id, mut local))) = hits.remove(k) else {
+        let Some(Some((group, id, mut local))) = hits.remove(k.as_str()) else {
             continue;
         };
         result.matched += 1;
@@ -321,7 +535,7 @@ pub(crate) fn merge(
     favorites.sort_unstable();
     for (group, table) in [(false, "channels"), (true, "groups")] {
         let mut rank: i64 = tx.query_row(
-            &format!("SELECT COALESCE(MAX(favorite),0) FROM {table}"),
+            &format!("SELECT COALESCE(MAX(favorite),0) FROM {table} WHERE favorite > 0"),
             [],
             |r| r.get(0),
         )?;
@@ -554,14 +768,26 @@ mod tests {
         set_movie(id, (3, Some(100), Some(100), None));
         sql::do_tx(|tx| {
             let source: i64=tx.query_row("SELECT source_id FROM channels WHERE id=?", [id], |r|r.get(0))?;
-            sql::begin_refresh(tx)?;
-            tx.execute("INSERT INTO refresh_seen(id) VALUES (?)",[id])?;
             tx.execute("INSERT INTO channels(name,source_id,media_type,favorite,favorite_at,unwatched_at)
                         SELECT name,source_id,media_type,0,200,300 FROM channels WHERE id=?", [id])?;
             let duplicate=tx.last_insert_rowid();
             tx.execute("INSERT INTO movie_positions(channel_id,position,updated_at) VALUES (?,1000,10),(?,300,20)",params![id,duplicate])?;
-            sql::finish_type(tx, source, 1)?;
-            sql::finish_refresh(tx, source)?;
+            let mut refresh = sql::RefreshState::begin(tx, source)?;
+            let input = sql::ChannelInput {
+                name: "Sync movie",
+                group_id: None,
+                image: None,
+                url: Some("http://localhost/m"),
+                source_id: source,
+                media_type: 1,
+                stream_id: None,
+                tv_archive: None,
+                archive_days: None,
+                epg_id: None,
+            };
+            assert_eq!(refresh.upsert(tx, &input, "1:900", 0)?, id);
+            refresh.finish_type(tx, 1)?;
+            refresh.finish_refresh(tx)?;
             tx.execute("INSERT INTO groups(name,source_id,media_type) VALUES ('Sync group',?,1)
                         ON CONFLICT(name,source_id) DO NOTHING", [source])?;
             tx.execute("UPDATE channels SET group_id=? WHERE id=?",params![group_id,id])?;
@@ -618,5 +844,60 @@ mod tests {
         sql::remove_last_watched(id).unwrap();
         let (_, _, watched, unwatched) = movie(id);
         assert!(watched.is_none() && unwatched >= Some(before));
+    }
+
+    #[test]
+    fn json_formatter_matches_sqlite_json_array() {
+        let db = sql::memory_db();
+        for (st, loc, user, kind, mt, item) in [
+            (
+                Some(0i64),
+                Some("My \"Quoted\"\\Playlist"),
+                None,
+                0u8,
+                Some(0i64),
+                "http://x/1\tCh\n1",
+            ),
+            (
+                Some(2),
+                Some("http://ex.com/a/b"),
+                Some("u\x08\x0c\x01"),
+                1,
+                None,
+                "Cat/Name \u{00e9}",
+            ),
+            (None, None, Some(""), 0, Some(2), "2:42"),
+            (
+                Some(1),
+                Some("https://a.test/x"),
+                Some("usr"),
+                0,
+                Some(1),
+                "a\rb\x1fc",
+            ),
+        ] {
+            let expected: String = db
+                .query_row(
+                    "SELECT json_array(?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![st, loc, user, kind as i64, mt, item],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut got = Vec::new();
+            got.push(b'[');
+            push_json_opt_i64(&mut got, st);
+            got.push(b',');
+            push_json_opt_str(&mut got, loc);
+            got.push(b',');
+            push_json_opt_str(&mut got, user);
+            got.push(b',');
+            got.push(b'0' + kind);
+            got.push(b',');
+            push_json_opt_i64(&mut got, mt);
+            got.push(b',');
+            push_json_str(&mut got, item);
+            got.push(b']');
+            assert_eq!(String::from_utf8(got).unwrap(), expected);
+        }
     }
 }

@@ -711,8 +711,9 @@ pub extern "C" fn get_alternates(task_id: u64, callback: FfiCallback, ptr: *cons
         ptr,
         len,
         |id: generated_proto::IdMessage| {
-            let mut list = generated_proto::ChannelList::from(alt::get_alternates(id.value)?);
-            list.preferred_channel_id = alt::preferred_channel(id.value)?;
+            let (channels, preferred) = alt::get_alternates_with_preferred(id.value)?;
+            let mut list = generated_proto::ChannelList::from(channels);
+            list.preferred_channel_id = preferred;
             Ok(generated_proto::ffi_result::Data::ChannelList(list))
         },
     )

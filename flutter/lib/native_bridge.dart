@@ -2,7 +2,6 @@ import 'dart:async';
 import 'models/bottom_bar.dart';
 import 'dart:ffi';
 import 'dart:io' show Platform;
-import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:protobuf/protobuf.dart' as $pb;
@@ -63,8 +62,7 @@ class NativeBridge {
           final completer = _pendingRequests.remove(taskId);
           try {
             if (completer == null || completer.isCompleted) return;
-            final copiedBytes = Uint8List.fromList(ptr.asTypedList(len));
-            final result = pb.FFIResult.fromBuffer(copiedBytes);
+            final result = pb.FFIResult.fromBuffer(ptr.asTypedList(len));
             completer.complete(result);
           } catch (e, stackTrace) {
             if (completer != null && !completer.isCompleted) {

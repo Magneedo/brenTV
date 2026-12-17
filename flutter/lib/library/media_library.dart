@@ -108,7 +108,11 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
       for (final j in recordings) {
         j.recover(unixNow);
       }
-      await persist();
+      if (recordings.isNotEmpty &&
+          jsonEncode(recordings.map((j) => j.toJson()).toList()) !=
+              state.recordingJobs) {
+        await persist();
+      }
     } catch (_) {
       storageError =
           'Could not load the saved DVR library. Restart the app before making changes.';
@@ -134,8 +138,21 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
     downloads.addListener(notifyListeners);
     initialized = true;
     WidgetsBinding.instance.addObserver(this);
-    if (Platform.isLinux) {
-      _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    _syncTimer();
+  }
+
+  void _syncTimer() {
+    if (!Platform.isLinux || _closing) return;
+    final needed = recordings.any(
+      (j) =>
+          j.state == RecordingState.scheduled ||
+          j.state == RecordingState.recording,
+    );
+    if (needed) {
+      _timer ??= Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    } else {
+      _timer?.cancel();
+      _timer = null;
     }
   }
 
@@ -234,6 +251,7 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
       rethrow;
     }
     notifyListeners();
+    _syncTimer();
     unawaited(_tick());
   }
 
@@ -263,6 +281,7 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
     } finally {
       _busy = false;
+      _syncTimer();
     }
   }
 
@@ -524,6 +543,7 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     await _finish(j);
+    _syncTimer();
   }
 
   Future<void> _finish(RecordingJob j) {
@@ -597,6 +617,7 @@ class MediaLibrary extends ChangeNotifier with WidgetsBindingObserver {
     recordings.remove(j);
     await persist();
     notifyListeners();
+    _syncTimer();
   }
 
   Future<void> shutdown() async {

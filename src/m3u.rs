@@ -1,14 +1,9 @@
-use std::io::{Seek, Write};
-use std::sync::LazyLock;
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader},
-};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, Write};
 
 use anyhow::{Context, Result, bail};
-use regex::{Captures, Regex};
-use types::{Channel, Source};
+use types::Source;
 
 use crate::generated_proto::RefreshStats;
 use crate::utils;
@@ -18,23 +13,15 @@ use crate::{
     utils::get_user_agent_from_source,
 };
 
-static NAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"tvg-name="(?P<name>[^"]*)""#).unwrap());
-static NAME_REGEX_ALT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#",(?P<name>[^\n\r\t]*)"#).unwrap());
-static ID_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"tvg-id="(?P<id>[^"]*)""#).unwrap());
-static LOGO_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"tvg-logo="(?P<logo>[^"]*)""#).unwrap());
-static GROUP_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"group-title="(?P<group>[^"]*)""#).unwrap());
-
-static HTTP_ORIGIN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"http-origin=(?P<origin>.+)"#).unwrap());
-static HTTP_REFERRER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"http-referrer=(?P<referrer>.+)"#).unwrap());
-static HTTP_USER_AGENT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"http-user-agent=(?P<user_agent>.+)"#).unwrap());
+struct M3uEntry {
+    name: Box<str>,
+    group: Option<Box<str>>,
+    image: Option<Box<str>>,
+    url: Box<str>,
+    epg_id: Option<Box<str>>,
+    headers: Option<ChannelHttpHeaders>,
+    position: usize,
+}
 
 pub fn read_m3u8(mut source: Source, _wipe: bool) -> Result<RefreshStats> {
     source.id = Some(sql::do_tx(|tx| {
@@ -54,34 +41,42 @@ pub fn read_m3u8(mut source: Source, _wipe: bool) -> Result<RefreshStats> {
 
 fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
     let source_id = source.id.context("no source id")?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let rules = sql::CategoryRules::load(source_id)?;
     // Entries per media type bucket (live, movies, series episodes).
-    let mut entries: [Vec<(Channel, Option<ChannelHttpHeaders>, usize)>; 3] = Default::default();
+    // Deduplicate per type during parsing so `seen` is freed before `RefreshState` loads DB keys.
+    let mut entries: [Vec<M3uEntry>; 3] = Default::default();
+    let mut seen: [HashSet<String>; 3] = Default::default();
     let mut failures: [Option<String>; 3] = Default::default();
-    let mut info = None;
-    let mut headers = None;
+    let mut info: Option<String> = None;
+    let mut headers: Option<ChannelHttpHeaders> = None;
     let mut position = 0;
     let mut playlist = false;
+    let mut line_buf = String::with_capacity(256);
+    let mut key_buf = String::with_capacity(128);
     // Some providers omit EXTM3U. Malformed entries preserve the affected
     // media type instead of silently deleting its previous channels.
-    for line in reader.lines() {
-        let line = line.context("Failed to read playlist")?;
-        let line = line.trim();
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .context("Failed to read playlist")?;
+        if n == 0 {
+            break;
+        }
+        let line = line_buf.trim();
         if line
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("#EXTM3U"))
         {
             playlist = true;
-            if source.epg_url.is_none() {
-                static EPG: LazyLock<Regex> =
-                    LazyLock::new(|| Regex::new(r#"(?:x-tvg-url|url-tvg)="([^"]+)""#).unwrap());
-                if let Some(url) = EPG.captures(line).and_then(|c| c.get(1)) {
-                    sql::get_conn()?.execute(
-                        "UPDATE sources SET epg_url=? WHERE id=? AND epg_url IS NULL",
-                        rusqlite::params![url.as_str(), source_id],
-                    )?;
-                }
+            if source.epg_url.is_none()
+                && let Some(url) = extract_epg_url(line)
+            {
+                sql::get_conn()?.execute(
+                    "UPDATE sources SET epg_url=? WHERE id=? AND epg_url IS NULL",
+                    rusqlite::params![url, source_id],
+                )?;
             }
         }
         if line
@@ -92,7 +87,7 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
             if info.is_some() {
                 bail!("Playlist entry has no URL");
             }
-            info = Some(line.to_string());
+            info = Some(line.to_owned());
             headers = None;
         } else if line
             .get(..10)
@@ -108,14 +103,24 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
         {
             let mt = media_bucket(line);
             if source.imports(mt) {
-                match get_channel_from_lines(first, line.to_string(), source_id) {
-                    Ok(channel) => entries[mt as usize].push((channel, headers.take(), position)),
+                match parse_entry(&first, line, headers.take(), position) {
+                    Ok(entry) => {
+                        key_buf.clear();
+                        key_buf.push_str(&entry.url);
+                        key_buf.push('\t');
+                        key_buf.push_str(&entry.name);
+                        if !seen[mt as usize].contains(key_buf.as_str()) {
+                            seen[mt as usize].insert(key_buf.clone());
+                            entries[mt as usize].push(entry);
+                        }
+                    }
                     Err(e) => failures[mt as usize] = Some(crate::redact::error(&e, &[])),
                 }
             }
             position += 1;
         }
     }
+    drop(seen);
     if !playlist {
         bail!("Not an M3U playlist");
     }
@@ -124,7 +129,7 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
     }
     let mut conn = sql::get_conn()?;
     let tx = conn.transaction()?;
-    sql::begin_refresh(&tx)?;
+    let mut state = sql::RefreshState::begin(&tx, source_id)?;
     let mut stats = RefreshStats {
         source_id,
         ..Default::default()
@@ -139,7 +144,7 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
         if source.imports(mt)
             && entries.is_empty()
             && failures[mt as usize].is_none()
-            && sql::has_media_rows(&tx, source_id, mt)?
+            && state.has_media_rows(mt)
         {
             failures[mt as usize] = Some("Provider returned an empty list".into());
         }
@@ -147,34 +152,47 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
             count.failed = true;
             count.error = Some(error);
         } else {
-            let mut groups = HashMap::new();
+            let mut groups: HashMap<String, i64> = HashMap::new();
             let mut categories: HashMap<String, u32> = HashMap::new();
-            let mut seen = std::collections::HashSet::new();
-            for (mut channel, headers, position) in entries {
-                let key = format!(
-                    "{}\t{}",
-                    channel.url.as_deref().context("missing URL")?,
-                    channel.name
-                );
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
+            for entry in entries {
                 count.fetched += 1;
-                if let Some(group) = &channel.group {
-                    *categories.entry(group.clone()).or_default() += 1;
+                if let Some(group) = entry.group.as_deref() {
+                    if let Some(c) = categories.get_mut(group) {
+                        *c += 1;
+                    } else {
+                        categories.insert(group.to_owned(), 1);
+                    }
                 }
-                if !rules.allows(mt, channel.group.as_deref()) {
+                if !rules.allows(mt, entry.group.as_deref()) {
                     count.excluded += 1;
                     continue;
                 }
-                sql::set_channel_group_id(&mut groups, &mut channel, &tx, &source_id)?;
-                let id = sql::upsert_channel(&tx, &channel, &key, position)?;
-                tx.prepare_cached("DELETE FROM channel_http_headers WHERE channel_id=?")?
-                    .execute([id])?;
-                if let Some(mut headers) = headers {
-                    headers.channel_id = Some(id);
-                    sql::insert_channel_headers(&tx, headers)?;
-                }
+                key_buf.clear();
+                key_buf.push_str(&entry.url);
+                key_buf.push('\t');
+                key_buf.push_str(&entry.name);
+                let group_id = sql::get_or_insert_group_cached(
+                    &mut groups,
+                    entry.group.as_deref(),
+                    entry.image.as_deref(),
+                    &tx,
+                    source_id,
+                    mt,
+                )?;
+                let input = sql::ChannelInput {
+                    name: &entry.name,
+                    group_id,
+                    image: entry.image.as_deref(),
+                    url: Some(&entry.url),
+                    source_id,
+                    media_type: mt,
+                    stream_id: None,
+                    tv_archive: None,
+                    archive_days: None,
+                    epg_id: entry.epg_id.as_deref(),
+                };
+                let id = state.upsert(&tx, &input, &key_buf, entry.position)?;
+                state.sync_channel_headers(&tx, id, entry.headers)?;
                 count.imported += 1;
             }
             count.categories = categories.len() as u32;
@@ -194,7 +212,7 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
                     false,
                 )?;
             }
-            sql::finish_type(&tx, source_id, mt)?;
+            state.finish_type(&tx, mt)?;
         }
         stats.types.push(count);
     }
@@ -204,7 +222,7 @@ fn import_file(source: &Source, file: File) -> Result<RefreshStats> {
         tx.rollback()?;
         stats.error = Some("All enabled media types failed".into());
     } else {
-        sql::finish_refresh(&tx, source_id)?;
+        state.finish_refresh(&tx)?;
         tx.commit()?;
         stats.success = true;
     }
@@ -246,98 +264,107 @@ pub async fn get_m3u8_from_link(mut source: Source, _wipe: bool) -> Result<Refre
     Ok(result.unwrap_or_else(|e| sql::failed_stats(&source, &e)))
 }
 
-fn extract_non_empty_capture(caps: Captures) -> Option<String> {
-    caps.get(1)
-        .map(|m| m.as_str().to_string())
-        .filter(|s| !s.trim().is_empty())
+#[inline]
+fn find_quoted_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[inline]
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn extract_epg_url(line: &str) -> Option<&str> {
+    let candidates = [
+        line.find("x-tvg-url=\"").map(|i| (i, i + 11)),
+        line.find("url-tvg=\"").map(|i| (i, i + 9)),
+    ];
+    let (_, start) = candidates.into_iter().flatten().min_by_key(|&(i, _)| i)?;
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    (!val.is_empty()).then_some(val)
+}
+
+#[inline]
+fn comma_name(line: &str) -> Option<&str> {
+    let idx = line.find(',')?;
+    let rest = &line[idx + 1..];
+    let end = rest.find(['\n', '\r', '\t']).unwrap_or(rest.len());
+    Some(&rest[..end])
 }
 
 fn set_http_headers(line: &str, headers: &mut ChannelHttpHeaders) -> bool {
-    if let Some(origin) = HTTP_ORIGIN_REGEX
-        .captures(line)
-        .and_then(extract_non_empty_capture)
-    {
-        headers.http_origin = Some(origin);
-        return true;
-    } else if let Some(referrer) = HTTP_REFERRER_REGEX
-        .captures(line)
-        .and_then(extract_non_empty_capture)
-    {
-        headers.referrer = Some(referrer);
-        return true;
-    } else if let Some(user_agent) = HTTP_USER_AGENT_REGEX
-        .captures(line)
-        .and_then(extract_non_empty_capture)
-    {
-        headers.user_agent = Some(user_agent);
-        return true;
+    if let Some(pos) = line.find("http-origin=") {
+        let val = &line[pos + 12..];
+        if !val.trim().is_empty() {
+            headers.http_origin = Some(val.to_owned());
+            return true;
+        }
+    }
+    if let Some(pos) = line.find("http-referrer=") {
+        let val = &line[pos + 14..];
+        if !val.trim().is_empty() {
+            headers.referrer = Some(val.to_owned());
+            return true;
+        }
+    }
+    if let Some(pos) = line.find("http-user-agent=") {
+        let val = &line[pos + 16..];
+        if !val.trim().is_empty() {
+            headers.user_agent = Some(val.to_owned());
+            return true;
+        }
     }
     false
 }
 
-fn get_channel_from_lines(first: String, mut second: String, source_id: i64) -> Result<Channel> {
-    second = second.trim().to_string();
-    if second.is_empty() {
+fn parse_entry(
+    first: &str,
+    second: &str,
+    headers: Option<ChannelHttpHeaders>,
+    position: usize,
+) -> Result<M3uEntry> {
+    let url = second.trim();
+    if url.is_empty() {
         bail!("second line is empty");
     }
-    let name = NAME_REGEX
-        .captures(&first)
-        .and_then(extract_non_empty_capture)
-        .or_else(|| {
-            let id = || {
-                ID_REGEX
-                    .captures(&first)
-                    .and_then(extract_non_empty_capture)
-            };
-            let name_alt = || {
-                NAME_REGEX_ALT
-                    .captures(&first)
-                    .and_then(extract_non_empty_capture)
-            };
-            name_alt().or(id())
-        })
+    let raw_id = find_quoted_attr(first, "tvg-id=\"");
+    let name = non_empty_trimmed(find_quoted_attr(first, "tvg-name=\""))
+        .or_else(|| non_empty_trimmed(comma_name(first)))
+        .or_else(|| non_empty_trimmed(raw_id))
         .context("Couldn't find name from Name or ID")?;
-    let group = GROUP_REGEX
-        .captures(&first)
-        .and_then(extract_non_empty_capture);
-    let image = LOGO_REGEX
-        .captures(&first)
-        .and_then(extract_non_empty_capture);
-    let channel = Channel {
-        id: None,
-        name: name.trim().to_string(),
-        group: group.map(|x| x.trim().to_string()),
-        image: image.map(|x| x.trim().to_string()),
-        url: Some(second.clone()),
-        media_type: media_bucket(&second),
-        source_id: Some(source_id),
-        series_id: None,
-        group_id: None,
-        hidden: false,
-        archive_days: None,
-        epg_id: ID_REGEX
-            .captures(&first)
-            .and_then(|c| c.name("id").map(|m| m.as_str().to_owned()))
-            .filter(|s| !s.is_empty()),
-        favorite: false,
-        stream_id: None,
-        tv_archive: None,
-        season_id: None,
-        episode_num: None,
-        quality: 0,
-        alt_key: None,
-    };
-    Ok(channel)
+    let group = non_empty_trimmed(find_quoted_attr(first, "group-title=\"")).map(Box::from);
+    let image = non_empty_trimmed(find_quoted_attr(first, "tvg-logo=\"")).map(Box::from);
+    let epg_id = raw_id.filter(|s| !s.is_empty()).map(Box::from);
+    Ok(M3uEntry {
+        name: Box::from(name),
+        group,
+        image,
+        url: Box::from(url),
+        epg_id,
+        headers,
+        position,
+    })
 }
 
 /// Which media type toggle an entry falls under: series (an Xtream-style
 /// `/series/` path), movie (`/movie/` path or a video file) or live.
 fn media_bucket(url: &str) -> u8 {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let segment = |name: &str| path.split('/').any(|part| part.eq_ignore_ascii_case(name));
-    if segment("series") {
-        media_type::SERIE
-    } else if segment("movie")
+    let mut is_movie = false;
+    for part in path.split('/') {
+        if part.eq_ignore_ascii_case("series") {
+            return media_type::SERIE;
+        }
+        if part.eq_ignore_ascii_case("movie") {
+            is_movie = true;
+        }
+    }
+    if is_movie
         || [".mp4", ".mkv", ".avi", ".m4v", ".mov", ".webm"]
             .iter()
             .any(|ext| {
@@ -353,8 +380,34 @@ fn media_bucket(url: &str) -> u8 {
 
 #[cfg(test)]
 mod test_m3u {
+    use super::*;
+    use crate::types::Channel;
 
-    use crate::m3u::get_channel_from_lines;
+    fn get_channel_from_lines(first: String, second: String, source_id: i64) -> Result<Channel> {
+        let entry = parse_entry(&first, &second, None, 0)?;
+        let mt = media_bucket(&entry.url);
+        Ok(Channel {
+            id: None,
+            name: String::from(entry.name),
+            group: entry.group.map(String::from),
+            image: entry.image.map(String::from),
+            url: Some(String::from(entry.url)),
+            media_type: mt,
+            source_id: Some(source_id),
+            series_id: None,
+            group_id: None,
+            hidden: false,
+            archive_days: None,
+            epg_id: entry.epg_id.map(String::from),
+            favorite: false,
+            stream_id: None,
+            tv_archive: None,
+            season_id: None,
+            episode_num: None,
+            quality: 0,
+            alt_key: None,
+        })
+    }
 
     #[test]
     fn test_get_channel_from_lines() {

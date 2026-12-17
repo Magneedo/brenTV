@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:brentv/models/channel.dart';
+import 'package:brentv/models/channel_http_headers.dart';
 import 'package:brentv/models/filters.dart';
 import 'package:brentv/models/media_type.dart';
 import 'package:brentv/models/settings.dart';
@@ -334,37 +335,38 @@ class ExternalMpv {
     ipc.events.listen((event) {
       if (identical(_ipc, ipc)) _event(event);
     });
-    if (!_settings!.numberKeySwitching) {
-      await ipc.command(['keybind', 'ESC', 'quit']);
-    }
-    for (final binding in <String, String>{
-      ...mpvKeyBindings,
-      if (_settings!.numberKeySwitching) ...{
-        for (var n = 0; n < 10; n++) '$n': 'brentv-number-$n',
-        'ENTER': 'brentv-number-go',
-        'ESC': 'brentv-number-cancel',
-      },
-    }.entries) {
-      await ipc.command([
-        'keybind',
-        binding.key,
-        'script-message ${binding.value}',
-      ]);
-    }
+    final setup = <Future<dynamic>>[
+      if (!_settings!.numberKeySwitching)
+        ipc.command(['keybind', 'ESC', 'quit']),
+      for (final binding in <String, String>{
+        ...mpvKeyBindings,
+        if (_settings!.numberKeySwitching) ...{
+          for (var n = 0; n < 10; n++) '$n': 'brentv-number-$n',
+          'ENTER': 'brentv-number-go',
+          'ESC': 'brentv-number-cancel',
+        },
+      }.entries)
+        ipc.command([
+          'keybind',
+          binding.key,
+          'script-message ${binding.value}',
+        ]),
+      ipc.observe([
+        'time-pos',
+        'duration',
+        'video-params',
+        'estimated-vf-fps',
+        'container-fps',
+        'video-bitrate',
+        'idle-active',
+      ]),
+    ];
+    await Future.wait(setup);
     if (!_recordingListening) {
       MediaLibrary.instance.addListener(_recordingChanged);
       _recordingListening = true;
     }
     _recordingChanged();
-    await ipc.observe([
-      'time-pos',
-      'duration',
-      'video-params',
-      'estimated-vf-fps',
-      'container-fps',
-      'video-bitrate',
-      'idle-active',
-    ]);
   }
 
   Future<void> _stop() async {
@@ -532,47 +534,51 @@ class ExternalMpv {
     }
     await _start();
     final ipc = _ipc!;
-    for (final option in recordingOscOptions(
-      live: feed.channel.mediaType == MediaType.livestream,
-    )) {
-      await ipc.command(['change-list', 'script-opts', 'append', option]);
-    }
-    final headers =
-        feed.channel.playbackHeaders ??
-        (feed.channel.id == null
-            ? null
-            : await NativeBridge.instance.getChannelHeaders(feed.channel.id!));
-    await ipc.command(['set_property', 'user-agent', headers?.userAgent ?? '']);
-    await ipc.command(['set_property', 'referrer', headers?.referrer ?? '']);
-    await ipc.command([
-      'set_property',
-      'http-header-fields',
-      [
-        if (headers?.httpOrigin?.isNotEmpty == true)
-          'Origin: ${headers!.httpOrigin}',
-      ],
-    ]);
+    final headersFuture = feed.channel.playbackHeaders != null
+        ? Future.value(feed.channel.playbackHeaders)
+        : (feed.channel.id == null
+              ? Future.value(null)
+              : NativeBridge.instance.getChannelHeaders(feed.channel.id!));
+    final positionFuture =
+        _channel!.mediaType == MediaType.movie && !_channel!.transient
+        ? NativeBridge.instance.getMoviePosition(_channel!.id!)
+        : Future.value(null);
+    final pre = await Future.wait<dynamic>([headersFuture, positionFuture]);
+    final headers = pre[0] as ChannelHttpHeaders?;
+    final position = pre[1] as int?;
     final title =
         _settings?.showProgrammes == true &&
             _settings?.guidePlayerTitles == true
         ? _guide.playbackTitle(feed.channel)
         : feed.channel.name;
-    await ipc.command(['set_property', 'force-media-title', title]);
+    await Future.wait<dynamic>([
+      for (final option in recordingOscOptions(
+        live: feed.channel.mediaType == MediaType.livestream,
+      ))
+        ipc.command(['change-list', 'script-opts', 'append', option]),
+      ipc.command(['set_property', 'user-agent', headers?.userAgent ?? '']),
+      ipc.command(['set_property', 'referrer', headers?.referrer ?? '']),
+      ipc.command([
+        'set_property',
+        'http-header-fields',
+        [
+          if (headers?.httpOrigin?.isNotEmpty == true)
+            'Origin: ${headers!.httpOrigin}',
+        ],
+      ]),
+      ipc.command(['set_property', 'force-media-title', title]),
+      ipc.command([
+        'set_property',
+        'hls-bitrate',
+        feed.maxBitrate?.toString() ?? 'max',
+      ]),
+      ipc.command([
+        'set_property',
+        'start',
+        position == null ? '0' : '$position',
+      ]),
+    ]);
     _displayedTitle = title;
-    await ipc.command([
-      'set_property',
-      'hls-bitrate',
-      feed.maxBitrate?.toString() ?? 'max',
-    ]);
-    final position =
-        _channel!.mediaType == MediaType.movie && !_channel!.transient
-        ? await NativeBridge.instance.getMoviePosition(_channel!.id!)
-        : null;
-    await ipc.command([
-      'set_property',
-      'start',
-      position == null ? '0' : '$position',
-    ]);
     _loadedChannel = null;
     _highWater = null;
     _forwardProgress = 0;

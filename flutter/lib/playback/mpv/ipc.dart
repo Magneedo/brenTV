@@ -57,9 +57,10 @@ class MpvIpc {
   }
 
   Future<void> observe(List<String> properties) async {
-    for (var i = 0; i < properties.length; i++) {
-      await command(['observe_property', i, properties[i]]);
-    }
+    await Future.wait([
+      for (var i = 0; i < properties.length; i++)
+        command(['observe_property', i, properties[i]]),
+    ]);
   }
 
   void close() {

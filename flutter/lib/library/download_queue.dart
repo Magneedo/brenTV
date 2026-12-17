@@ -161,13 +161,27 @@ class DownloadQueue extends ChangeNotifier {
           job.bytes = job.total;
         }
       }
-      await persist();
+      if (jobs.isNotEmpty &&
+          jsonEncode(jobs.map((j) => j.toJson()).toList()) != value) {
+        await persist();
+      }
     } catch (_) {
       storageError =
           'Could not load saved downloads. Restart before making changes.';
     }
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => pump());
+    _syncTimer();
     unawaited(pump());
+  }
+
+  void _syncTimer() {
+    if (_closed) return;
+    final needed = jobs.any((j) => j.state == DownloadState.queued);
+    if (needed) {
+      _timer ??= Timer.periodic(const Duration(seconds: 1), (_) => pump());
+    } else {
+      _timer?.cancel();
+      _timer = null;
+    }
   }
 
   Future<void> persist() {
@@ -213,6 +227,7 @@ class DownloadQueue extends ChangeNotifier {
       rethrow;
     }
     notifyListeners();
+    _syncTimer();
     unawaited(pump());
   }
 
@@ -244,6 +259,7 @@ class DownloadQueue extends ChangeNotifier {
       }
     } finally {
       _pumping = false;
+      _syncTimer();
     }
   }
 
@@ -369,6 +385,7 @@ class DownloadQueue extends ChangeNotifier {
       }
     } finally {
       _clients[job.id]?.close(force: true);
+      _syncTimer();
       notifyListeners();
     }
   }
@@ -658,6 +675,7 @@ class DownloadQueue extends ChangeNotifier {
       job.retryAt = unixNow + 2;
     }
     await persist();
+    _syncTimer();
     notifyListeners();
   }
 
@@ -670,6 +688,7 @@ class DownloadQueue extends ChangeNotifier {
     job.attempts = 0;
     job.retryAt = 0;
     await persist();
+    _syncTimer();
     notifyListeners();
     unawaited(pump());
   }
@@ -700,6 +719,7 @@ class DownloadQueue extends ChangeNotifier {
     }
     jobs.remove(job);
     await persist();
+    _syncTimer();
     notifyListeners();
   }
 
@@ -744,6 +764,7 @@ class DownloadQueue extends ChangeNotifier {
         rethrow;
       }
       notifyListeners();
+      _syncTimer();
       unawaited(pump());
       return;
     }
