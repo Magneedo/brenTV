@@ -842,7 +842,7 @@ impl<'a> Lines<'a> {
         ];
         let list = &mut self.lists[kind];
         let Some(name) = names.iter().map(|n| n.trim()).find(|n| !n.is_empty()) else {
-            list.error = Some(anyhow!("Couldn't find name from Name or ID"));
+            list.error = Some(anyhow!("An entry has neither a name nor a number"));
             return;
         };
         let id = playlist_id(url, name);

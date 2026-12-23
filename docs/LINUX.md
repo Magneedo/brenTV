@@ -71,7 +71,7 @@ doesn't read `mpv.conf`.
 
 - *Hardware decoding* is mpv's `hwdec`.
 - *Cache seconds* and *Demuxer max MiB* say how much is loaded ahead.
-- *Low latency livestreams* uses mpv's profile of that name.
+- *Low latency for live channels* uses mpv's profile of that name.
 - *Extra mpv arguments* are split as in a shell, but no shell runs.
 
 A live stream that ends is tried again after 1, 2 and 4 seconds, and then with

@@ -26,10 +26,8 @@ written in Rust; on iOS a thin Swift shell puts it on the screen.
   through a folder on your own server or a file. Both are encrypted, and need no
   account.
 
-brenTV began as a fork of [Fred TV Mobile](https://github.com/Fredolx/fred-tv-mobile)
-by Frédéric Lachapelle (Fredolx), at its commit `6ed07a9` (2026-07-18), one
-after v2.0.2. Version 1.1 is written anew, without Flutter. It takes over the
-library, settings, recordings and downloads of earlier versions.
+Version 1.1 is written anew. It takes over the library, settings, recordings and
+downloads of 1.0.
 
 ## Install
 
@@ -83,5 +81,5 @@ made for, and [brenOS](https://github.com/Magneedo/brenOS) the desktop around it
 
 ## License
 
-GNU Affero General Public License, version 3 or later; see [LICENSE](LICENSE).
-Settings → About → Licenses lists everything built in.
+MIT; see [LICENSE](LICENSE). Settings → About → Licenses has the notices of what
+is built in.

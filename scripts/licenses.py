@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Prints the licenses of everything built into brenTV.
+"""Prints the license of brenTV and those of what is built into it.
 
 Usage: licenses.py TARGET [FFMPEG] > licenses.txt
 
 TARGET is one such as aarch64-apple-ios, FFMPEG what build-ffmpeg.sh made.
-Settings shows the file, which lies next to the program.
+Settings shows the file, which lies next to the program. It has what the
+licenses ask for and no more: where there is a choice, the one that asks for
+least counts, and each text is there once.
 """
 import json
 import os
+import re
 import subprocess
 import sys
+
+# These ask for nothing in a program that is given away built.
+SILENT = {"Zlib", "Unlicense", "0BSD", "CC0-1.0"}
 
 command = ["cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", sys.argv[1]]
 data = json.loads(subprocess.run(command, check=True, capture_output=True).stdout)
@@ -26,40 +32,52 @@ while todo:
         built.add(package)
         todo += needs[package]
 
-texts = {}  # by what they say, whatever the line breaks
+texts = {}  # what each says without the names in it, and who uses it
 
 
 def add(name, *path):
     with open(os.path.join(*path), encoding="utf-8", errors="replace") as file:
-        text = file.read()
-    texts.setdefault(" ".join(text.split()), (text.strip(), []))[1].append(name)
+        lines = [line.strip() for line in file.read().strip().split("\n")]
+    title = r"(The )?MIT License( \(MIT\))?|=+|-+"
+    holder = r"(Copyright|\(c\)|©) .*(\d{4}|Developers|Contributors|Authors)"
+    whole = len(lines) > 100  # the long ones name others, and stay as they are
+    holders = [] if whole else [line for line in lines if re.match(holder, line, re.I)]
+    rest = [line for line in lines if line not in holders and not re.fullmatch(title, line, re.I)]
+    key = re.sub(r"\W+", " ", " ".join(rest)).strip().lower()
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines if whole else rest)).strip()
+    users = texts.setdefault(key, (text, {}))[1]
+    users.setdefault(name, []).extend(h for h in holders if h not in users.get(name, []))
 
 
 here = os.path.dirname(os.path.abspath(__file__))
-add("brenTV", here, "../LICENSE")
-if len(sys.argv) > 2:
-    add("FFmpeg", sys.argv[2], "COPYING.LGPLv2.1")
 for package in sorted((packages[p] for p in built), key=lambda p: p["name"]):
-    if package["source"] is None:
+    if package["source"] is None or SILENT & set(re.split(r" OR |/", package["license"])):
         continue
     folder = os.path.dirname(package["manifest_path"])
     files = [f for f in os.listdir(folder) if f.startswith(("LICENSE", "COPYING"))]
-    # Where there is a choice it is the short one, MIT.
+    # Of the others MIT is the short one.
     chosen = [f for f in files if "MIT" in f] or [f for f in files if "APACHE" not in f] or files
+    if " AND " in package["license"]:
+        chosen = files
     if not chosen:
         sys.exit(f"{package['name']} brings no license")
     for file in chosen:
         add(package["name"], folder, file)
+add("Material Icons, cut down to those used here", here, "../assets/icons-LICENSE")
+if len(sys.argv) > 2:
+    add("FFmpeg", sys.argv[2], "COPYING.LGPLv2.1")
 
-print("""brenTV is free software under the GNU Affero General Public License, version 3 or later. It \
-is based on Fred TV Mobile by Fredolx. Its source is at https://github.com/Magneedo/brenTV
-
-It is built with the software below and with the Rust standard library (MIT, The Rust Project \
-Contributors). Icons are from Google's Material Symbols (Apache 2.0).""")
+with open(os.path.join(here, "../LICENSE"), encoding="utf-8") as file:
+    print("brenTV\n\n" + file.read().strip())
+print("\n\nbrenTV is built with the Rust standard library (MIT, Copyright (c) The Rust Project \
+Contributors) and with what follows.")
 if len(sys.argv) > 2:
     print("""
-It also has parts of FFmpeg (LGPL 2.1 or later), unchanged and from https://ffmpeg.org. \
-scripts/build-ffmpeg.sh of brenTV's source says which, and builds them anew; with that, brenTV can \
-be built with a changed FFmpeg.""")
-for text, names in sorted(texts.values(), key=lambda t: (len(t[0]) > 5000, t[1])):
-    print(f"\n\n{', '.join(dict.fromkeys(names))}\n\n{text}")
+FFmpeg (LGPL 2.1 or later) is unchanged and from https://ffmpeg.org, with only the parts that \
+scripts/build-ffmpeg.sh names. With the source at https://github.com/Magneedo/brenTV, brenTV can be \
+built with a changed FFmpeg.""")
+for text, users in sorted(texts.values(), key=lambda t: (len(t[0]) > 5000, -len(t[1]))):
+    print("\n")
+    for name, holders in users.items():
+        print("\n".join([name + (":" if holders else "")] + ["  " + h for h in holders]))
+    print("\n" + text)

@@ -83,7 +83,7 @@ impl Setup {
             return;
         }
         if self.step == Name && app.store.state.sources.iter().any(|s| s.name == text(0)) {
-            self.wrong = "Name already exists";
+            self.wrong = "Another source has this name";
             return;
         }
         match (self.step, self.kind) {
@@ -103,14 +103,14 @@ impl Setup {
     fn draw(&mut self, app: &mut App, ui: &mut Ui, r: Rect) {
         let kind = |s: &Setup| SOURCES.iter().position(|k| k.0 == s.kind).unwrap_or(2);
         let (title, more) = match self.step {
-            Welcome if self.first => ("Welcome to brenTV", "Let's set up your first source"),
-            Welcome => ("Welcome to brenTV", "Let's set up your new source"),
-            Kind => ("What is your provider type?", ""),
-            Name => ("What should we name this source?", ""),
-            Url => ("What is your provider's URL?", ""),
-            Username => ("What is your username?", ""),
-            Password => ("What is your password?", ""),
-            Finish => ("Done!", "You're all set 🎉"),
+            Welcome if self.first => ("Welcome to brenTV", "Add a source of channels to begin."),
+            Welcome => ("New source", "Add channels from another place."),
+            Kind => ("Where do your channels come from?", ""),
+            Name => ("Name this source", ""),
+            Url => ("Address of your provider", ""),
+            Username => ("Your user name", ""),
+            Password => ("Your password", ""),
+            Finish => ("Ready", "Your source is set up."),
         };
         let field = match self.step {
             Name => Some((0, "Name", icons::LABEL_OUTLINE)),
@@ -215,8 +215,11 @@ fn ask_imports(app: &mut App) {
                 .ok_or("Choose at least one".into())
         });
     app.ask(dialog.then(|app, answer| {
-        let Some(page) = app.page::<Setup>().filter(|_| answer.button == Some(1)) else { return };
-        let [name, url, username, password] = page.fields.each_ref().map(|f| f.text.trim().to_string());
+        let Some(page) = app.page::<Setup>().filter(|_| answer.button == Some(1)) else {
+            return;
+        };
+        let [name, url, username, password] =
+            page.fields.each_ref().map(|f| f.text.trim().to_string());
         let mut source = Source::new(page.kind);
         source.imports = [0, 1, 2].map(|i| answer.switches[i]);
         (source.name, source.url) = (name, url);
@@ -234,9 +237,9 @@ fn ask_imports(app: &mut App) {
         if !after.is_empty() {
             return save(app, source);
         }
-        let dialog = Dialog::new("Is this the right URL?")
-            .text("It seems your url is not pointing to an Xtream API server, brenTV can correct the URL automatically for you")
-            .buttons(&["Proceed anyway", "Correct URL automatically"]);
+        let dialog = Dialog::new("Check the address")
+            .text("This does not look like the address of an Xtream server. brenTV can correct it.")
+            .buttons(&["Keep it", "Correct it"]);
         app.ask(dialog.then(move |app, answer| {
             if answer.button == Some(1)
                 && let Some(url) = address::join(&source.url, "/player_api.php")

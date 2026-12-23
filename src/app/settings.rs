@@ -186,7 +186,7 @@ const GUIDE: [Toggle; 6] = [
     ),
 ];
 const LINUX_LIVE: [Toggle; 2] = [
-    ("Low latency livestreams", "", |s| &mut s.low_latency),
+    ("Low latency for live channels", "", |s| &mut s.low_latency),
     (
         "Automatic quality discovery (external mpv)",
         "Find HLS playlists and alternate feeds in the background",
@@ -259,7 +259,7 @@ impl Sections {
                 s.square = i == 1
             });
         }
-        if rows.switch("Force TV Mode", "", &mut app.store.state.settings.tv) {
+        if rows.switch("Always use TV mode", "", &mut app.store.state.settings.tv) {
             app.store.touch();
             app.go(Place::Settings);
         }
@@ -492,7 +492,7 @@ impl Sections {
 
     fn sources(&self, app: &mut App, rows: &mut Rows) {
         if rows.switch(
-            "Refresh sources on start",
+            "Refresh sources at every start",
             "",
             &mut app.store.state.settings.refresh_on_start,
         ) {
@@ -603,7 +603,7 @@ impl Sections {
                 }
                 Some(_) => app.confirm_delete("source", &source.name, move |app| {
                     app.store.remove_source(id);
-                    app.say("Successfully deleted source");
+                    app.say("Source deleted");
                     if app.store.state.sources.is_empty() {
                         app.go(Place::All);
                     }
@@ -903,9 +903,8 @@ impl Page for Sections {
                     }
                 }),
                 ("About", "Project and license", icons::INFO_OUTLINE, |_, app, rows| {
-                    let more = format!("{VERSION} · AGPL-3.0 · Based on Fred TV by Fredolx");
-                    if rows.item("About brenTV", &more) {
-                        app.outside(Outside::Open("https://github.com/Fredolx/fred-tv-mobile".into()));
+                    if rows.item("About brenTV", &format!("{VERSION} · MIT license")) {
+                        app.outside(Outside::Open("https://github.com/Magneedo/brenTV".into()));
                     }
                     if rows.item("Licenses", "Of brenTV and what it is built with") {
                         app.open(Licenses(licenses()));
@@ -1127,8 +1126,7 @@ struct Licenses(Vec<String>);
 fn licenses() -> Vec<String> {
     let program = std::env::current_exe().and_then(|p| p.canonicalize());
     let text = program.and_then(|p| std::fs::read_to_string(p.with_file_name("licenses.txt")));
-    let text =
-        text.unwrap_or_else(|_| "brenTV is free software under the AGPL 3.0 or later.".into());
+    let text = text.unwrap_or_else(|_| "brenTV has the MIT license.".into());
     text.split("\n\n").map(String::from).collect()
 }
 

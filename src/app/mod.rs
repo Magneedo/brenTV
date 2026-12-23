@@ -274,7 +274,7 @@ impl App {
         if state.seen == VERSION || self.store.broken.is_some() {
             return;
         }
-        let dialog = Dialog::new(format!("What's new: update {VERSION}"));
+        let dialog = Dialog::new(format!("New in brenTV {VERSION}"));
         self.ask(
             dialog
                 .text(NEWS)
@@ -432,7 +432,7 @@ impl App {
         let short = text.lines().next().unwrap_or("").to_string();
         self.offer(short, "Details", move |app| {
             let dialog = Dialog::new("Error")
-                .text("The following error occurred. If this error persists, please report it.")
+                .text("Something went wrong. Please report it if it happens again.")
                 .code(&text)
                 .buttons(&["Report issue", "Copy", "Close"]);
             app.ask(dialog.then(move |app, answer| match answer.button {

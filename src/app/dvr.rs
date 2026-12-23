@@ -980,11 +980,9 @@ impl App {
         name: &str,
         act: impl FnOnce(&mut App) + Send + 'static,
     ) {
-        let dialog = Dialog::new("Confirm deletion")
-            .text(format!(
-                "You are about to delete {kind} {name}, are you sure?"
-            ))
-            .buttons(&["Cancel", "Confirm"]);
+        let dialog = Dialog::new(format!("Delete this {kind}?"))
+            .text(format!("{name} is gone for good then."))
+            .buttons(&["Cancel", "Delete"]);
         self.ask(dialog.then(|app, answer| {
             if answer.button == Some(1) {
                 act(app);

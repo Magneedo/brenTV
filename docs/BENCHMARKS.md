@@ -8,7 +8,7 @@ the [documents of 1.0.0](https://github.com/Magneedo/brenTV/blob/v1.0.0/docs/BEN
 
 | | 1.0.0 | 1.1.0 | |
 | --- | ---: | ---: | ---: |
-| Linux, installed | 46.4 MB | 4.3 MB | −91% |
+| Linux, installed | 46.4 MB | 4.2 MB | −91% |
 | Linux, download | 17.7 MB | 1.6 MB | −91% |
 | iOS, IPA | 24.4 MB | 3.8 MB | −84% |
 | iOS, app | 59.0 MB | 7.6 MB | −87% |

@@ -581,8 +581,8 @@ fn episodes_are_kept_when_they_are_listed_badly() {
     }
 }
 
-/// `1.0.0.sqlite.gz` was made by brenTV 1.0.0 itself, from a made-up provider
-/// and a playlist.
+/// `1.0.0.sqlite.gz` has what brenTV 1.0.0 itself stored, in tables without
+/// indexes, from a made-up provider and a playlist.
 #[test]
 fn everything_of_1_0_is_taken_over() {
     let library = Library::new(Source::default());

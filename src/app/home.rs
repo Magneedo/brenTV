@@ -969,7 +969,7 @@ impl Page for List {
                 ui.fill(place, 28.0, 0x1aeeeeee);
             }
             ui.icon(place, icons::ARROW_UPWARD, 24.0, TEXT);
-            ui.say(place, "Scroll to Top");
+            ui.say(place, "Back to the top");
             if tap.clicked {
                 ui.glide_to(id, 0.0);
             }
