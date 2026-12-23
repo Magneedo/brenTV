@@ -2,6 +2,8 @@
 # Builds the parts of FFmpeg that ios/convert.c needs into build/ffmpeg-SDK,
 # for "iphoneos" or "iphonesimulator". LGPL 2.1 or later; needs Xcode.
 set -eu
+# Its own tools have to run on this Mac.
+unset IPHONEOS_DEPLOYMENT_TARGET
 cd "$(dirname "$0")/.."
 version=9.1
 hash=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
