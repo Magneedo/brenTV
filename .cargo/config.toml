@@ -1,0 +1,3 @@
+# Relocations in their packed form (glibc 2.36 or later), equal functions once.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Clink-args=-Wl,-z,pack-relative-relocs -Wl,--icf=safe"]

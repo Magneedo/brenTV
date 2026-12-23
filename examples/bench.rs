@@ -1,271 +1,208 @@
-#[allow(dead_code, clippy::enum_variant_names)]
-#[path = "../src/generated_proto.rs"]
-mod proto;
-use prost::Message;
-use std::{
-    sync::{Mutex, mpsc},
-    time::Instant,
-};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//! Imports 160,000 made-up entries and asks for lists of them. Use it with
+//! `cargo run --release --example bench [m3u|xtream]`.
 
-type Ffi = extern "C" fn(u64, extern "C" fn(u64, *mut u8, usize), *const u8, usize);
-static ANSWER: Mutex<Option<mpsc::Sender<Vec<u8>>>> = Mutex::new(None);
-extern "C" fn callback(_: u64, ptr: *mut u8, len: usize) {
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    brentv_core::free_message(ptr, len);
-    ANSWER
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .send(bytes)
-        .unwrap();
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::time::Instant;
+
+use brentv::refresh::refresh;
+use brentv::state::{Sort, Source, SourceKind};
+use brentv::store::{Query, Store, View};
+
+fn milliseconds(from: Instant) -> f64 {
+    from.elapsed().as_secs_f64() * 1000.0
 }
-fn call(f: Ffi, message: &impl Message) -> proto::FfiResult {
-    let (tx, rx) = mpsc::channel();
-    *ANSWER.lock().unwrap() = Some(tx);
-    let bytes = message.encode_to_vec();
-    f(1, callback, bytes.as_ptr(), bytes.len());
-    let result = proto::FfiResult::decode(rx.recv().unwrap().as_slice()).unwrap();
-    assert!(result.success, "{:?}", result.error_message);
-    result
-}
-fn latency(label: &str, filters: proto::Filters) {
-    let mut times = Vec::new();
+
+fn time(label: &str, mut work: impl FnMut() -> usize) {
+    let mut times = vec![];
+    let mut found = 0;
     for _ in 0..31 {
-        let now = Instant::now();
-        call(brentv_core::get_channels, &filters);
-        times.push(now.elapsed().as_secs_f64() * 1000.0);
+        let from = Instant::now();
+        found = work();
+        times.push(milliseconds(from));
     }
     times.sort_by(f64::total_cmp);
-    println!("{label}: median={:.3}ms p95={:.3}ms", times[15], times[29]);
+    println!(
+        "{label}: median={:.3}ms p95={:.3}ms ({found} entries)",
+        times[15], times[29]
+    );
 }
+
+fn memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    peak.unwrap_or("unknown").trim().into()
+}
+
 fn main() {
-    let kind = std::env::args().nth(1).unwrap_or_else(|| "m3u".into());
-    let dir = std::env::temp_dir().join(format!(
-        "brentv-bench-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let mut lists = Vec::new();
+    let kind = std::env::args().nth(1).unwrap_or("m3u".into());
+    let folder = std::env::temp_dir().join(format!("brentv-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
     let mut m3u = String::from("#EXTM3U\n");
-    for (mt, total) in [(0, 100_000), (1, 50_000), (2, 10_000)] {
-        let mut list = Vec::with_capacity(total);
+    let mut lists = vec![];
+    for (kind, total) in [(0, 100_000), (1, 50_000), (2, 10_000)] {
+        let mut list = vec![];
         for i in 0..total {
-            let name = format!(
-                "{} {} {:06}",
-                ["Live", "Movie", "Series"][mt],
-                if i % 10 == 0 {
-                    "News"
-                } else if i % 7 == 0 {
-                    "Sport HD"
-                } else {
-                    "Entertainment"
-                },
-                i
-            );
-            let url = format!(
-                "http://127.0.0.1/{}/{i}{}",
-                ["live", "movie", "series"][mt],
-                if mt == 1 { ".mp4" } else { ".ts" }
-            );
+            let topic = match i {
+                i if i % 10 == 0 => "News",
+                i if i % 7 == 0 => "Sport HD",
+                _ => "Entertainment",
+            };
+            let name = format!("{} {topic} {i:06}", ["Live", "Movie", "Series"][kind]);
+            let path = ["live", "movie", "series"][kind];
+            let end = if kind == 1 { ".mp4" } else { ".ts" };
             m3u.push_str(&format!(
-                "#EXTINF:-1 group-title=\"Category {}\",{name}\n{url}\n",
+                "#EXTINF:-1 group-title=\"Category {}\",{name}\nhttp://127.0.0.1/{path}/{i}{end}\n",
                 i % 100
             ));
-            list.push(serde_json::json!({"stream_id":i+1,"series_id":i+1,"name":name,"category_id":(i%100).to_string(),"container_extension":"mp4"}));
+            list.push(format!(
+                r#"{{"category_id":"{}","container_extension":"mp4","name":"{name}","series_id":{},"stream_id":{}}}"#,
+                i % 100, i + 1, i + 1
+            ));
         }
-        lists.push(serde_json::to_vec(&list).unwrap());
+        lists.push(format!("[{}]", list.join(",")));
     }
-    let cats=serde_json::to_vec(&(0..100).map(|i|serde_json::json!({"category_id":i.to_string(),"category_name":format!("Category {i}")})).collect::<Vec<_>>()).unwrap();
-    let lists = std::sync::Arc::new(lists);
-    let cats = std::sync::Arc::new(cats);
-    runtime.spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let (lists, cats) = (lists.clone(), cats.clone());
-            tokio::spawn(async move {
-                let mut buf = [0; 8192];
-                let n = socket.read(&mut buf).await.unwrap();
-                let text = String::from_utf8_lossy(&buf[..n]);
-                let index = if text.contains("get_vod") {
-                    1
-                } else if text.contains("get_series") {
-                    2
-                } else {
-                    0
+    let categories: Vec<String> = (0..100)
+        .map(|i| format!(r#"{{"category_id":"{i}","category_name":"Category {i}"}}"#))
+        .collect();
+    let categories = format!("[{}]", categories.join(","));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let answers = Arc::new((lists, categories));
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let (mut socket, answers) = (socket.unwrap(), answers.clone());
+            std::thread::spawn(move || {
+                let mut request = [0; 8192];
+                let n = socket.read(&mut request).unwrap();
+                let text = String::from_utf8_lossy(&request[..n]);
+                let body = match &text {
+                    t if t.contains("categories") => &answers.1,
+                    t if t.contains("get_vod") => &answers.0[1],
+                    t if t.contains("get_series") => &answers.0[2],
+                    _ => &answers.0[0],
                 };
-                let body = if text.contains("categories") {
-                    cats.as_slice()
-                } else {
-                    lists[index].as_slice()
-                };
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                socket.write_all(body).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(body.as_bytes());
             });
         }
     });
-    let fixture = dir.join("fixture.m3u");
-    std::fs::write(&fixture, m3u).unwrap();
-    call(
-        brentv_core::initialize,
-        &proto::InitMessage {
-            db_path: dir.to_string_lossy().into(),
-            temp_path: dir.to_string_lossy().into(),
+    let mut source = match kind.as_str() {
+        "xtream" => Source {
+            url: format!("http://{address}/player_api.php"),
+            username: "user".into(),
+            password: "pass".into(),
+            ..Source::new(SourceKind::Xtream)
         },
-    );
-    let mut src = proto::Source {
-        name: "bench".into(),
-        url: Some(if kind == "xtream" {
-            format!("http://{address}/player_api.php")
-        } else {
-            fixture.to_string_lossy().into()
-        }),
-        username: Some("fixture".into()),
-        password: Some("fixture".into()),
-        source_type: if kind == "xtream" { 2 } else { 0 },
-        enabled: true,
-        ..Default::default()
-    };
-    let now = Instant::now();
-    call(brentv_core::process_source, &src);
-    println!("{kind} import: {:.3}s", now.elapsed().as_secs_f64());
-    src.id = Some(1);
-    let filters = proto::Filters {
-        source_ids: vec![1],
-        media_types: vec![0, 1, 2],
-        page: 1,
-        ..Default::default()
-    };
-    let result = call(brentv_core::get_channels, &filters);
-    if let Some(proto::ffi_result::Data::ChannelList(channels)) = result.data {
-        for channel in channels.channels.iter().take(20) {
-            let id = channel.id.unwrap();
-            call(
-                brentv_core::favorite,
-                &proto::ToggleFavorite {
-                    channel_id: id,
-                    favorite: true,
-                },
-            );
-            call(
-                brentv_core::add_last_watched,
-                &proto::IdMessage { value: id },
-            );
+        _ => {
+            let path = folder.join("list.m3u");
+            std::fs::write(&path, &m3u).unwrap();
+            Source {
+                url: path.to_str().unwrap().into(),
+                ..Source::new(SourceKind::File)
+            }
         }
+    };
+    brentv::jobs::begin();
+    let data = folder.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut store = Store::open(&data);
+    source.id = store.add_source(source.clone());
+    let labels = [
+        "first import",
+        "refresh",
+        "refresh",
+        "refresh with a new entry",
+    ];
+    // The server above always answers the same.
+    let known = if kind == "xtream" { 3 } else { 4 };
+    for label in &labels[..known] {
+        if label.ends_with("new entry") {
+            m3u.push_str("#EXTINF:-1 group-title=\"Category 1\",New\nhttp://127.0.0.1/new.ts\n");
+            std::fs::write(&source.url, &m3u).unwrap();
+        }
+        let from = Instant::now();
+        let has = [0, 1, 2].map(|k| store.has(source.id, k));
+        let new = refresh(store.source(source.id).unwrap().clone(), has, &data);
+        let read = milliseconds(from);
+        if let Some(e) = &new.stats.error {
+            panic!("{e}");
+        }
+        let imported: u32 = new.stats.kinds.iter().map(|k| k.imported).sum();
+        assert!(store.apply(new));
+        store.save();
+        println!(
+            "{label}: {:.1}ms, {read:.1}ms of it reading ({imported} entries)",
+            milliseconds(from)
+        );
     }
-    let now = Instant::now();
-    call(brentv_core::refresh_source, &src);
-    println!("refresh: {:.3}s", now.elapsed().as_secs_f64());
-    latency(
-        "provider page 1",
-        proto::Filters {
-            sort: 2,
-            ..filters.clone()
-        },
-    );
-    latency(
-        "provider page 200",
-        proto::Filters {
-            sort: 2,
-            page: 200,
-            ..filters.clone()
-        },
-    );
-    latency("all page 1", filters.clone());
-    latency(
-        "search news",
-        proto::Filters {
-            query: Some("news".into()),
-            ..filters.clone()
-        },
-    );
-    latency(
-        "keywords sport hd",
-        proto::Filters {
-            query: Some("sport hd".into()),
-            use_keywords: true,
-            ..filters.clone()
-        },
-    );
-    latency(
-        "page 200",
-        proto::Filters {
-            page: 200,
-            ..filters.clone()
-        },
-    );
-    latency(
-        "categories",
-        proto::Filters {
-            view_type: 1,
-            ..filters.clone()
-        },
-    );
-    latency(
-        "favorites",
-        proto::Filters {
-            view_type: 2,
-            ..filters.clone()
-        },
-    );
-    latency(
-        "history",
-        proto::Filters {
-            view_type: 3,
-            ..filters
-        },
-    );
-    println!(
-        "{}",
-        std::fs::read_to_string("/proc/self/status")
+    let size = |folder: &std::path::Path| -> u64 {
+        std::fs::read_dir(folder)
             .unwrap()
-            .lines()
-            .find(|l| l.starts_with("VmHWM"))
-            .unwrap()
-    );
-    let size: u64 = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|p| p.unwrap())
-        .filter(|p| {
-            p.file_name()
-                .to_string_lossy()
-                .starts_with("db_rust.sqlite")
-        })
-        .map(|p| p.metadata().unwrap().len())
-        .sum();
-    println!("DB including WAL: {size} bytes");
-    let db = rusqlite::Connection::open(dir.join("db_rust.sqlite")).unwrap();
-    let state: (i64, i64, i64) = db
-        .query_row(
-            "SELECT count(*),sum(favorite>0),count(last_watched) FROM channels",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(state, (160_000, 20, 20));
-    println!(
-        "State: channels={} favorites={} history={}",
-        state.0, state.1, state.2
-    );
-    drop(db);
-    std::fs::remove_dir_all(&dir).unwrap();
+            .map(|f| f.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    println!("files: {:.1} MiB", size(&data) as f64 / 1048576.0);
+    println!("peak memory: {}", memory());
+    let query = |view, text: &str, words| Query {
+        view,
+        kinds: [true; 3],
+        group: None,
+        text: text.into(),
+        words,
+        sort: Sort::Provider,
+        hidden: false,
+    };
+    time("open the library", || Store::open(&data).groups.len());
+    time("all", || store.list(&query(View::All, "", false)).len());
+    time("categories", || {
+        store.list(&query(View::Categories, "", false)).len()
+    });
+    time("search \"news\"", || {
+        store.list(&query(View::All, "news", false)).len()
+    });
+    time("search \"0999\"", || {
+        store.list(&query(View::All, "0999", false)).len()
+    });
+    time("words \"news live\"", || {
+        store.list(&query(View::All, "news live", true)).len()
+    });
+    time("category", || {
+        store
+            .list(&Query {
+                group: Some(5),
+                ..query(View::All, "", false)
+            })
+            .len()
+    });
+    time("by name", || {
+        store
+            .list(&Query {
+                sort: Sort::Up,
+                ..query(View::All, "", false)
+            })
+            .len()
+    });
+    for id in store
+        .list(&query(View::All, "", false))
+        .into_iter()
+        .step_by(3000)
+        .take(50)
+    {
+        let item = store.item(id).unwrap();
+        store.set_favorite(&item, true);
+        store.watched(&item);
+    }
+    time("favorites", || {
+        store.list(&query(View::Favorites, "", false)).len()
+    });
+    time("history", || {
+        store.list(&query(View::History, "", false)).len()
+    });
+    println!("peak memory: {}", memory());
+    std::fs::remove_dir_all(&folder).unwrap();
 }

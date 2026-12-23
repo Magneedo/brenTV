@@ -1,57 +1,87 @@
 # brenTV
 
-IPTV player for Linux (Wayland) and iOS: M3U files, M3U links and Xtream
-Codes accounts, with live TV, movies and series.
+A small, fast IPTV player for Linux, iPhone and iPad: live TV, movies and
+series from Xtream Codes accounts, M3U links and M3U files.
 
-brenTV is a fork of [Fred TV Mobile](https://github.com/Fredolx/fred-tv-mobile)
-by Frédéric Lachapelle (Fredolx), under the same license (AGPL-3.0). It
-branched from upstream commit `6ed07a9` (2026-07-18), one commit after v2.0.2.
+## What it is
 
-## What it adds to Fred TV
+One program of about 4 MB that starts at once and draws its own window. It is
+written in Rust; on iOS a thin Swift shell puts it on the screen.
 
-- Per source: import only live TV, movies and/or series; disabled types are not downloaded.
-- Per source and media type: include or exclude categories (Xtream fetches only what's needed when it can).
-- Names-only channel and category tiles, with no artwork requests or decoding. The grid fills the window and loads more as you scroll.
-- Favorite channels and categories with the tile menu, right-click, F or long-press; Favorites has separate Channels, Movies, Series, and Categories tabs, in your own order (tile menu or Ctrl+↑/↓); F1–F9 in mpv follow it. `/` jumps to the search box. Settings → Start page opens a main page or a starred category.
-- Catalog movies and episodes save progress during playback and on close. Reopen one to resume.
-- Settings → Private sync keeps favorites, category favorites, recent history and movie positions in step between devices with the same sources. The latest change wins, including removals and rewinds. Sync never sends logins, media or titles.
-  - Automatic sync (off by default) uses a server you run and a 39-digit sync number instead of an account. The server stores one encrypted, padded copy under a name derived from the number and never sees the number or the activity. brenTV syncs at startup, when it comes to the foreground or goes to the background, a few seconds after a change, and when you quit with unsynced changes. A movie stopped at 30 minutes on one device resumes there on the next. Your server must allow GET and PUT for your sync number. It can see your IP address, request times and padded file sizes. See [how sync works](docs/ARCHITECTURE.md#automatic-sync).
-  - Without a server, save an encrypted file and open it on the other device with its separate 39-digit number. Each export has a new number.
-- Live program guide: compact now/next text for Xtream channels, plus program titles in the player. Settings can disable all guide requests.
-- Full program grid with six-hour windows, visible-row loading, and catch-up buttons only for eligible archived programs. Provider wall-clock dates are used for catch-up URLs.
-- Hide individual channels or whole categories with the tile menu or H; restore them in Settings without deleting favorites, history or positions.
-- Optional XMLTV for M3U sources: exact `tvg-id` matching, bounded XML/gzip loading, disabled by default.
-- Dark theme in dwl's colors (#222222, #444444, #005577).
-- UI scale (Settings, or Ctrl+= / Ctrl+- / Ctrl+0) zooms the whole app. `?` or Settings → Keyboard shortcut list shows every key.
-- Media: browse and play local files from `~/Videos` on Linux or Files → On My iPhone → brenTV on iOS. Download progress opens from a small floating indicator.
-- Linux DVR: record the current channel or schedule a program from the guide; recordings are saved locally. Keep the app open for schedules.
-- Download movies and episodes for offline playback, with pause/resume, season queues, and shared provider connection limits.
-- Reorder and show or hide bottom-bar destinations in Settings → Appearance.
-- Settings in collapsible sections; no hover labels.
-- Search updates immediately by default; an optional typing delay and separate guide, player-title, XMLTV, quality-discovery and shortcut switches are in Settings.
-- Adaptive HLS playback with automatic quality; Apple’s standard playback controls on iOS.
-- Alternate feeds (FHD/HD/SD/backup) grouped automatically, switchable instantly, with manual overrides.
-- Linux: external mpv over IPC (hardware decoding, buffering settings, one reused window for fast switching, keys for next/previous channel and feeds), swallowed by dwl; or embedded mpv in the brenTV window with a side menu for input rate and buffering, alternate feeds, channels and tracks.
-- iOS: native player with Picture-in-Picture, background audio and lock-screen controls. Live channels Apple can't play as provided are repackaged on the phone, MKV movies stream while they convert, and downloads finish as MP4.
-- Faster, incremental and transactional refresh that keeps favorites, history and positions and reports what it imported.
+- **Lists** of channels, movies and series with instant search, categories,
+  favorites in your own order, history and saved positions. They show names
+  only and never load artwork. Hide what you don't want to see, and choose per
+  source which kinds and categories to import.
+- **Guide** with what is on now, a grid of six-hour windows, and catch-up where
+  the provider keeps an archive. Playlists can use an XMLTV guide.
+- **Playback** in [mpv](https://mpv.io), in a window of its own or inside
+  brenTV, with keys for the next channel, the last one, your favorites and
+  other feeds of the same channel. On iOS it is Apple's player, with Picture in
+  Picture, background audio and lock-screen controls. What Apple can't play is
+  converted on the phone while you watch.
+- **Recordings** on Linux, now or scheduled from the guide.
+- **Downloads** of movies, episodes and whole seasons, which go on where they
+  stopped.
+- **Private sync** of favorites, history and positions between your devices,
+  through a folder on your own server or a file. Both are encrypted, and need no
+  account.
+
+brenTV began as a fork of [Fred TV Mobile](https://github.com/Fredolx/fred-tv-mobile)
+by Frédéric Lachapelle (Fredolx), at its commit `6ed07a9` (2026-07-18), one
+after v2.0.2. Version 1.1 is written anew, without Flutter. It takes over the
+library, settings, recordings and downloads of earlier versions.
 
 ## Install
 
-The [releases page](https://github.com/Magneedo/brenTV/releases) has a Linux
-x86_64 archive and an unsigned iPhone IPA that you sign with your own Apple
-account.
+The [releases](https://github.com/Magneedo/brenTV/releases) have a package for
+Linux (x86_64) and an unsigned app for iOS 15 or later.
 
-- Linux: [docs/LINUX.md](docs/LINUX.md)
-- iOS: [docs/IOS.md](docs/IOS.md)
+**Linux.** Unpack the archive and run `./install.sh`. It installs to `~/.local`;
+`PREFIX=/usr/local ./install.sh` installs elsewhere, and
+`./install.sh --uninstall` removes it again. You need a Wayland desktop, mpv,
+libcurl and fontconfig, and ffmpeg for recordings. More in
+[docs/LINUX.md](docs/LINUX.md).
 
-## Develop
+**iPhone and iPad.** Sign and install the IPA with a tool such as
+[SideStore](https://sidestore.io). More in [docs/IOS.md](docs/IOS.md).
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the layout, the Rust↔Dart
-contract and the design of each feature. Benchmarks: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+**From source.** With Rust and Python, `scripts/package-linux.sh` builds the
+Linux package into `dist/`; `cargo run --release` just runs the program. On a
+Mac with Xcode, `scripts/build-ios.sh` builds the IPA.
 
-Upstream's Android, Windows, macOS, web and Flatpak files were removed here;
-account for those platform differences when porting upstream fixes.
+## Use
+
+The first start asks for your provider: the address, user name and password of
+an Xtream account, or a playlist. Add more under Settings → Sources, where you
+can also refresh them.
+
+Every channel has a menu (⋮, right-click or a long press) with favorites, other
+feeds, the guide, recording and hiding. On Linux, `?` lists all keys: `/`
+searches, `1`–`8` change pages, `F` stars, `G` opens the guide, `R` records.
+
+Settings → Private sync connects your devices. Automatic sync needs a web folder
+of yours that answers GET and PUT; [how it works](docs/ARCHITECTURE.md#automatic-sync)
+says what the server can see.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/` | Everything the app does; `main.rs` is the Linux window |
+| `src/ui/`, `src/app/` | The interface toolkit, and the pages made with it |
+| `ios/` | The Swift shell, Apple's player and the converter |
+| `linux/` | Installer and desktop entry |
+| `scripts/` | Packaging for both systems |
+| `tests/`, `examples/` | Tests of the library, and a benchmark |
+| `docs/` | [Linux](docs/LINUX.md), [iOS](docs/IOS.md), [architecture](docs/ARCHITECTURE.md), [benchmarks](docs/BENCHMARKS.md) |
+
+## Related
+
+[B-Reader](https://github.com/Magneedo/b-reader) reads feeds and books.
+[brendwl](https://github.com/Magneedo/brendwl) is the window manager brenTV is
+made for, and [brenOS](https://github.com/Magneedo/brenOS) the desktop around it.
 
 ## License
 
-AGPL-3.0, see [LICENSE](LICENSE).
+GNU Affero General Public License, version 3 or later; see [LICENSE](LICENSE).
+Settings → About → Licenses lists everything built in.
