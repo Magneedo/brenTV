@@ -212,6 +212,14 @@ fn main() {
         ["hammer", name, folder, from, change] => hammer(name, Path::new(folder), from, change),
         ["examine", name, folder] => examine(name, Path::new(folder)),
         ["takeover", folder] => takeover(Path::new(folder)),
+        ["check", name, folder] => {
+            // With the daily copy, if there is one.
+            let _ = std::fs::remove_file(Path::new(folder).join("state.backup"));
+            let mut library = open(name, Path::new(folder));
+            let begun = Instant::now();
+            assert!(library.faults().is_empty());
+            json!({ "check_ms": ms(begun) })
+        }
         _ => panic!("see measure.py for how this is used"),
     };
     println!("{result}");
@@ -815,7 +823,7 @@ fn hammer(name: &str, folder: &Path, from: &str, change: &str) -> Value {
     let (send, get) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let mut imports = 0;
-        for i in 1.. {
+        for i in 1..usize::MAX {
             if imports == 0
                 || get.try_recv().is_ok_and(|done| {
                     library.apply(done);
@@ -842,12 +850,14 @@ fn hammer(name: &str, folder: &Path, from: &str, change: &str) -> Value {
 /// Has the app take over the database of brenTV 1.0, as its first start does.
 fn takeover(folder: &Path) -> Value {
     brentv::jobs::begin();
+    let begun = Instant::now();
     let mut store = brentv::store::Store::open(folder);
     if let Some(why) = &store.broken {
         return json!({ "broken": why });
     }
     store.save();
     brentv::jobs::finish();
+    eprintln!("{:.1} ms", ms(begun));
     let mut marks: Vec<String> = store
         .state
         .marks

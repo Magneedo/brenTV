@@ -400,8 +400,7 @@ impl App {
                     r.file = Some(made.to_string_lossy().into_owned());
                 }
                 self.settle_recording(id, Recorded::Completed, note.filter(|_| early));
-                // Only once it is written down where the recording is now.
-                jobs::run(jobs::Kind::Write, move || drop(std::fs::remove_file(file)));
+                self.store.remove_later(vec![file]);
             }
             Err(true) => {
                 if let Some(r) = self.recording(id) {

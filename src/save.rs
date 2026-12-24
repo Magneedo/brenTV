@@ -8,7 +8,7 @@ use std::fs::{File, copy, rename};
 use std::io::ErrorKind;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -47,8 +47,15 @@ pub struct Changes {
 pub struct Save {
     db: Db,
     folder: PathBuf,
+    /// All that was to be written is.
+    pub good: bool,
+    /// The database turned out damaged. It stays until all there is comes
+    /// from memory.
+    pub damaged: bool,
     /// A new database took the place of a damaged one.
     renewed: bool,
+    /// When a copy was last tried.
+    tried: Option<Instant>,
 }
 
 /// What was there.
@@ -67,10 +74,17 @@ impl Save {
             // There was one, or there would be no copy.
             Ok((_, None)) if from.exists() => anyhow!(Damage("it was empty".into())),
             Ok((save, state)) => {
+                let lost = damaged(folder).filter(|_| state.is_none()).map(|file| {
+                    format!(
+                        "Your library was damaged on the disk, and there was no copy of it yet. \
+                        What is left of it is in {}.",
+                        file.display()
+                    )
+                });
                 return Ok(Found {
                     save,
                     state,
-                    notice: None,
+                    notice: lost,
                 });
             }
             Err(e) => e,
@@ -103,16 +117,28 @@ impl Save {
         let path = folder.join(FILE);
         // It has passwords in it.
         create(&path).context("It cannot be written")?;
-        let db = Db::open(&path, Mode::Create)?;
-        // Readers never wait, and a change is one write. The log stays short.
-        db.run(
-            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
-            PRAGMA wal_autocheckpoint = 100",
-        )?;
+        let open = |first: &str| {
+            let db = Db::open(&path, Mode::Create)?;
+            // Readers never wait, and a change is one write. The log stays short.
+            db.run(&format!(
+                "PRAGMA busy_timeout = 5000; {first}; PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 100"
+            ))?;
+            anyhow::Ok(db)
+        };
+        let db = open("").or_else(|e| match is_damage(&e) {
+            true => Err(e),
+            // On a full disk there is no room for the file by which several
+            // programs share the log.
+            false => open("PRAGMA locking_mode = EXCLUSIVE").map_err(|_| e),
+        })?;
         Ok(Save {
             db,
             folder: folder.into(),
+            good: true,
+            damaged: false,
             renewed: false,
+            tried: None,
         })
     }
 
@@ -145,28 +171,29 @@ impl Save {
         Ok((save, Some(state)))
     }
 
+    /// Writes a change. If that finds the database damaged, a new one takes
+    /// its place with the next change that is whole.
     pub fn write(&mut self, changes: &Changes) -> Result<()> {
+        if self.damaged && changes.whole && !self.renewed {
+            // Closed first: SQLite removes the log by its name then.
+            self.db = Db::open(Path::new(":memory:"), Mode::Create)?;
+            put_aside(&self.folder)?;
+            *self = Save::connect(&self.folder)?;
+            self.renewed = true;
+        }
         let done = self.put(changes);
         if done.is_err() {
             let _ = self.db.run("ROLLBACK");
         }
-        self.renew(done)
+        self.good = done.is_ok() && (self.good || changes.whole);
+        self.damaged |= done.as_ref().is_err_and(is_damage);
+        done
     }
 
     /// Copies the database once a day, if it is whole.
     pub fn back_up(&mut self) -> Result<()> {
         let done = self.copy();
-        self.renew(done)
-    }
-
-    /// Puts a new database in the place of one that turns out damaged. All of
-    /// it is in memory, and comes again.
-    fn renew(&mut self, done: Result<()>) -> Result<()> {
-        if done.as_ref().is_err_and(is_damage) && !self.renewed {
-            put_aside(&self.folder)?;
-            *self = Save::connect(&self.folder)?;
-            self.renewed = true;
-        }
+        self.damaged |= done.as_ref().is_err_and(is_damage);
         done
     }
 
@@ -195,7 +222,7 @@ impl Save {
         let remove = db.prepare("DELETE FROM mark WHERE source = ? AND key = ?")?;
         for m in &changes.marks {
             let (source, key) = (i64::from(m.key.source), &m.key.key[..]);
-            if !m.is_used() {
+            if !m.is_used() || key.is_empty() {
                 remove.run(&[source.into(), key.into()])?;
                 continue;
             }
@@ -216,12 +243,16 @@ impl Save {
         db.run("COMMIT")
     }
 
-    fn copy(&self) -> Result<()> {
+    fn copy(&mut self) -> Result<()> {
         let path = self.folder.join(COPY);
-        let day = Duration::from_secs(86_400);
-        if age(&path).is_some_and(|age| age < day) || self.db.number("PRAGMA user_version")? == 0 {
+        let (hour, day) = (Duration::from_secs(3600), Duration::from_secs(86_400));
+        if self.tried.is_some_and(|at| at.elapsed() < hour)
+            || age(&path).is_some_and(|age| age < day)
+            || self.db.number("PRAGMA user_version")? == 0
+        {
             return Ok(());
         }
+        self.tried = Some(Instant::now());
         let mut answer = String::new();
         self.db
             .each("PRAGMA quick_check", |c| answer = c.string(0))?;
@@ -258,15 +289,15 @@ pub fn is_damage(e: &anyhow::Error) -> bool {
 
 fn mark(c: &Cells) -> Result<Mark> {
     // SQLite reads what is missing at the end of a file as zeros.
-    let never_empty = |i| {
-        let missing = || anyhow!(Damage("a part of it is missing".into()));
-        c.number(i).ok_or_else(missing)
-    };
-    let episode = Some(c.text(9)).filter(|e| !e.is_empty());
+    let missing = || anyhow!(Damage("a part of it is missing".into()));
+    let never_empty = |i| c.number(i).ok_or_else(missing);
+    let text = |i| std::str::from_utf8(c.blob(i)).map_err(|_| missing());
+    let key = Some(text(1)?).filter(|k| !k.is_empty());
+    let episode = Some(text(9)?).filter(|e| !e.is_empty());
     Ok(Mark {
         key: Key {
             source: never_empty(0)? as u32,
-            key: c.string(1),
+            key: key.ok_or_else(missing)?.into(),
         },
         favorite: never_empty(2)?,
         favorite_at: c.number(3),
@@ -303,6 +334,16 @@ fn put_aside(folder: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The last database that was put aside.
+fn damaged(folder: &Path) -> Option<PathBuf> {
+    let all = std::fs::read_dir(folder).ok()?.flatten().map(|f| f.path());
+    let is = |path: &PathBuf| {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        name.is_some_and(|n| n.starts_with("state.damaged-") && !n.ends_with("-shm"))
+    };
+    all.filter(is).max()
 }
 
 fn age(path: &Path) -> Option<Duration> {
@@ -617,10 +658,20 @@ mod tests {
         let mut save = Save::open(&folder.0).unwrap().save;
         write(&mut save, vec![mark(1, "a", 1)]);
         save.back_up().unwrap();
-        save.db.run("UPDATE part SET value = '{'").unwrap();
-        let found = Save::open(&folder.0).unwrap();
-        assert!(found.notice.is_some());
-        assert_eq!(found.state.unwrap().seen, "1");
+        drop(save);
+        for change in [
+            "UPDATE part SET value = '{'",
+            "UPDATE mark SET key = CAST(x'61ff' AS TEXT)",
+            "UPDATE mark SET key = ''",
+        ] {
+            let save = Save::open(&folder.0).unwrap().save;
+            save.db.run(change).unwrap();
+            drop(save);
+            let found = Save::open(&folder.0).unwrap();
+            assert!(found.notice.is_some(), "{change}");
+            let state = found.state.unwrap();
+            assert_eq!((state.marks.len(), &state.seen[..]), (1, "1"));
+        }
         // One from the future is none, and is left alone.
         let folder = Folder::new("future");
         let save = Save::open(&folder.0).unwrap().save;
@@ -630,6 +681,75 @@ mod tests {
         };
         assert!(e.to_string().contains("newer"));
         assert_eq!(folder.damaged(), 0);
+    }
+
+    #[test]
+    fn damage_found_at_the_end_is_mended_too() {
+        let folder = Folder::new("end");
+        let mut store = library(&folder);
+        for row in store.list(&Query {
+            view: View::All,
+            kinds: [false, true, false],
+            group: None,
+            text: String::new(),
+            words: false,
+            sort: Default::default(),
+            hidden: false,
+        }) {
+            let item = store.item(row).unwrap();
+            store.set_position(&item, 60);
+        }
+        store.finish();
+        assert!(
+            folder.0.join(COPY).exists(),
+            "copied after the first change"
+        );
+        {
+            let save = store.save.as_ref().unwrap().lock().unwrap();
+            save.db.run("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let mut file = std::fs::read(folder.file()).unwrap();
+            file[4096..].fill(0x5a);
+            std::fs::write(folder.file(), &file).unwrap();
+            save.db.run("PRAGMA shrink_memory").unwrap();
+        }
+        store.state.next = 9;
+        // Its file stays: nothing says yet that it is not needed.
+        let kept = folder.0.join("original.ts");
+        std::fs::write(&kept, "").unwrap();
+        store.remove_later(vec![kept.clone()]);
+        store.finish();
+        assert!(kept.exists());
+        assert_eq!(folder.damaged(), 1);
+        let again = Save::open(&folder.0).unwrap().state.unwrap();
+        assert!(all(&again) == all(&store.state));
+        store.remove_later(vec![kept.clone()]);
+        jobs::finish();
+        assert!(!kept.exists());
+        // A database that is gone with no copy of it is told.
+        drop(store);
+        jobs::replies();
+        std::fs::remove_file(folder.0.join(COPY)).unwrap();
+        std::fs::remove_file(folder.file()).unwrap();
+        let notice = Save::open(&folder.0).unwrap().notice.unwrap();
+        assert!(notice.contains("state.damaged-"));
+    }
+
+    #[test]
+    fn what_a_source_left_is_not_the_next_ones() {
+        let folder = Folder::new("left");
+        let mut store = library(&folder);
+        assert_eq!(store.lists(2), [None, Some(7), Some(7)]);
+        // What is damaged is fetched again, and shown until then.
+        store.damaged.insert((2, 1));
+        store.load();
+        assert_eq!(store.lists(2), [None, None, Some(7)]);
+        assert_eq!(store.files().len(), 4);
+        // As after a restored copy, which knows only the first.
+        store.state.sources.pop();
+        store.state.next = 2;
+        assert_eq!(store.add_source(Source::new(SourceKind::Xtream)), 2);
+        store.load();
+        assert_eq!(store.files().len(), 2);
     }
 
     #[test]
@@ -649,6 +769,8 @@ mod tests {
             ..Default::default()
         };
         assert!(save.write(&one).is_err_and(|e| is_damage(&e)));
+        assert!(save.damaged && !save.good);
+        assert_eq!(folder.damaged(), 0, "it stays until there is a new one");
         // The app answers with all it has.
         let all = Changes {
             whole: true,
@@ -656,6 +778,9 @@ mod tests {
             ..Default::default()
         };
         save.write(&all).unwrap();
+        // The log is there too, had the app ended here.
+        let there = Save::open(&folder.0).unwrap().state.unwrap();
+        assert_eq!(there.marks.len(), 500);
         drop(save);
         let found = Save::open(&folder.0).unwrap();
         assert!(found.notice.is_none());

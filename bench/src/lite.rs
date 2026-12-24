@@ -264,7 +264,12 @@ impl Lite {
         Ok(all)
     }
 
-    fn names(&self) -> Result<&Names> {
+    /// All names in memory; their order too when it is asked for.
+    fn names(&mut self, ordered: bool) -> Result<&Names> {
+        let ordered = ordered && !self.tune.names;
+        if ordered && self.names.get().is_some_and(|n| n.sorted.get().is_none()) {
+            self.names.take();
+        }
         if self.names.get().is_none() {
             let mut names = Names {
                 ids: vec![],
@@ -282,7 +287,9 @@ impl Lite {
                 names.ends.push(names.text.len() as u32);
                 names.text.push(b'\n');
             }
-            names.sorted(self.tune.names);
+            if ordered {
+                names.sort();
+            }
             names.text.make_ascii_lowercase();
             let _ = self.names.set(names);
         }
@@ -385,7 +392,8 @@ impl Lite {
             }
             _ if self.tune.search == Search::Memory => {
                 let chosen = parts.iter().fold(0u64, |all, p| all | 1 << p);
-                Shown::Rows(self.names()?.search(&words, ask.sort, chosen))
+                let by_name = ask.sort != Sort::Provider;
+                Shown::Rows(self.names(by_name)?.search(&words, ask.sort, chosen))
             }
             _ if self.tune.search == Search::Triples
                 && words.iter().all(|w| w.len() > 2)
@@ -759,27 +767,25 @@ impl Names {
         &self.text[from..self.ends[at] as usize]
     }
 
-    /// Sorts the names while they are as they are, unless an index does it.
-    fn sorted(&self, indexed: bool) {
-        if !indexed {
-            let mut all: Vec<(u64, u32)> = (0..self.ids.len())
-                .map(|at| {
-                    let (name, mut first) = (self.name(at), [0; 8]);
-                    let n = name.len().min(8);
-                    first[..n].copy_from_slice(&name[..n]);
-                    (u64::from_be_bytes(first), at as u32)
-                })
-                .collect();
-            let part = |at: u32| self.ids[at as usize] & 63;
-            all.sort_unstable_by(|a, b| {
-                let rest = || self.name(a.1 as usize).cmp(self.name(b.1 as usize));
-                a.0.cmp(&b.0)
-                    .then_with(rest)
-                    .then(part(a.1).cmp(&part(b.1)))
-                    .then(a.1.cmp(&b.1))
-            });
-            let _ = self.sorted.set(all.into_iter().map(|a| a.1).collect());
-        }
+    /// Sorts the names while they are as they are.
+    fn sort(&self) {
+        let mut all: Vec<(u64, u32)> = (0..self.ids.len())
+            .map(|at| {
+                let (name, mut first) = (self.name(at), [0; 8]);
+                let n = name.len().min(8);
+                first[..n].copy_from_slice(&name[..n]);
+                (u64::from_be_bytes(first), at as u32)
+            })
+            .collect();
+        let part = |at: u32| self.ids[at as usize] & 63;
+        all.sort_unstable_by(|a, b| {
+            let rest = || self.name(a.1 as usize).cmp(self.name(b.1 as usize));
+            a.0.cmp(&b.0)
+                .then_with(rest)
+                .then(part(a.1).cmp(&part(b.1)))
+                .then(a.1.cmp(&b.1))
+        });
+        let _ = self.sorted.set(all.into_iter().map(|a| a.1).collect());
     }
 
     fn search(&self, words: &[&str], sort: Sort, parts: u64) -> Vec<i64> {
@@ -933,7 +939,7 @@ impl Worker {
                 };
                 let (list, row) = (&lists[l], next[l]);
                 next[l] += 1;
-                let id = (list.places[row] as i64 + 1) * GAP << 6 | l as i64;
+                let id = ((list.places[row] as i64 + 1) * GAP) << 6 | l as i64;
                 insert(
                     &mut put,
                     id,
@@ -1026,7 +1032,7 @@ impl Worker {
             // No room left: everything gets a new place.
             ids.iter_mut()
                 .enumerate()
-                .for_each(|(i, id)| *id = (i as i64 + 1) * GAP << 6 | part);
+                .for_each(|(i, id)| *id = ((i as i64 + 1) * GAP) << 6 | part);
         }
         let stays = |at: usize| fits && stay[at] && places[at].is_some_and(|p| old[p as usize].1);
         {

@@ -294,16 +294,18 @@ impl App {
         work(
             move || files.into_iter().filter(|f| !f.is_whole()).collect(),
             |app, bad: Vec<crate::catalog::File>| {
-                let mut sources = std::mem::take(&mut app.store.damaged);
-                for file in bad.iter().filter(|f| !f.is_whole()) {
-                    let _ = std::fs::remove_file(&file.path);
-                    sources.push(file.source);
-                }
+                // Not if a new one took its place meanwhile.
+                let bad = bad.iter().filter(|f| !f.is_whole());
+                app.store.damaged.extend(bad.map(|f| (f.source, f.kind)));
+                let mut sources: Vec<u32> = app.store.damaged.iter().map(|d| d.0).collect();
                 sources.dedup();
                 if !sources.is_empty() {
-                    app.store.load();
                     app.say("A list was damaged on the disk and is fetched again.");
-                    app.refresh(sources, |_, _| ());
+                    app.refresh(sources, |app, results| {
+                        if results.iter().any(|r| r.1.error.is_some()) {
+                            settings::show_results(app, results);
+                        }
+                    });
                 }
             },
         );
@@ -885,9 +887,7 @@ impl App {
         self.finish_downloads();
         self.finish_recordings();
         self.sync_at_end();
-        // Again, if it could not be saved before.
-        self.store.touch();
-        self.store.save();
+        self.store.finish();
     }
 }
 

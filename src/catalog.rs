@@ -10,6 +10,8 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{Once, OnceLock};
 
 use anyhow::{Result, bail};
 use memchr::memmem;
@@ -57,7 +59,79 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 impl Drop for Map {
     fn drop(&mut self) {
+        MAPPED.iter().for_each(|(at, end)| {
+            if at.load(Relaxed) == self.0 as usize {
+                end.store(0, Release);
+                at.store(0, Release);
+            }
+        });
         unsafe { libc::munmap(self.0 as *mut _, self.1) };
+    }
+}
+
+impl Map {
+    fn new(file: &fs::File, size: usize) -> Option<Map> {
+        static GUARD: Once = Once::new();
+        GUARD.call_once(guard);
+        let (read, share) = (libc::PROT_READ, libc::MAP_SHARED);
+        let at =
+            unsafe { libc::mmap(std::ptr::null_mut(), size, read, share, file.as_raw_fd(), 0) };
+        if at == libc::MAP_FAILED {
+            return None;
+        }
+        let taken = |(own, _): &&(AtomicUsize, AtomicUsize)| {
+            own.compare_exchange(0, at as usize, AcqRel, Relaxed)
+                .is_ok()
+        };
+        if let Some((_, end)) = MAPPED.iter().find(taken) {
+            end.store(at as usize + size, Release);
+        }
+        Some(Map(at as *const u8, size))
+    }
+}
+
+/// Where the mapped files begin and end. The handler of a signal can use no
+/// lock.
+static MAPPED: [(AtomicUsize, AtomicUsize); 256] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 256];
+static PAGE: AtomicUsize = AtomicUsize::new(0);
+/// What the signal did before.
+static BEFORE: OnceLock<libc::sigaction> = OnceLock::new();
+
+/// Where the disk cannot read a mapped file the system would end the app. It
+/// gets zeros instead, and the list is found damaged and fetched again.
+fn guard() {
+    unsafe {
+        PAGE.store(libc::sysconf(libc::_SC_PAGESIZE) as usize, Release);
+        let mut before = std::mem::zeroed();
+        libc::sigaction(libc::SIGBUS, std::ptr::null(), &mut before);
+        let _ = BEFORE.set(before);
+        let mut own: libc::sigaction = std::mem::zeroed();
+        own.sa_sigaction = unreadable as *const () as usize;
+        own.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGBUS, &own, std::ptr::null_mut());
+    }
+}
+
+extern "C" fn unreadable(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let at = (*info).si_addr() as usize;
+        #[cfg(not(target_os = "linux"))]
+        let at = (*info).si_addr as usize;
+        let is_own = MAPPED.iter().any(|(own, end)| {
+            let from = own.load(Acquire);
+            from != 0 && from <= at && at < end.load(Acquire).next_multiple_of(PAGE.load(Acquire))
+        });
+        let page = (at & !(PAGE.load(Acquire) - 1)) as *mut libc::c_void;
+        let how = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+        let zeros = || libc::mmap(page, PAGE.load(Acquire), libc::PROT_READ, how, -1, 0);
+        if (!is_own || zeros() == libc::MAP_FAILED)
+            && let Some(before) = BEFORE.get()
+        {
+            // The same happens again, and is not for this one.
+            libc::sigaction(libc::SIGBUS, before, std::ptr::null_mut());
+        }
     }
 }
 
@@ -266,13 +340,9 @@ impl Part {
         if size < HEAD * 8 || !size.is_multiple_of(8) {
             bail!("The list is incomplete");
         }
-        let (read, share) = (libc::PROT_READ, libc::MAP_SHARED);
-        let at =
-            unsafe { libc::mmap(std::ptr::null_mut(), size, read, share, file.as_raw_fd(), 0) };
-        if at == libc::MAP_FAILED {
+        let Some(map) = Map::new(&file, size) else {
             bail!("The list cannot be read");
-        }
-        let map = Map(at as *const u8, size);
+        };
         let head = unsafe { std::slice::from_raw_parts(map.0.cast::<u64>(), size / 8) };
         let (count, columns) = (head[3] as usize, head[4] as usize);
         let Some(lengths) = head.get(HEAD..HEAD + columns.min(size)) else {
@@ -518,6 +588,29 @@ mod tests {
         }
         part.search(&[b"channel 2", b"7"], |row| all += row);
         all
+    }
+
+    /// What is behind the end of a mapped file cannot be read, as what a
+    /// failing disk has lost.
+    #[test]
+    fn what_the_disk_cannot_read_is_zeros() {
+        let folder = std::env::temp_dir().join(format!("brentv-unread-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = list(&folder);
+        for left in [4096, 0] {
+            list(&folder);
+            let part = Part::open(&path, 1, 0).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_len(left).unwrap();
+            walk(&part);
+            assert!(!part.is_whole());
+        }
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            MAPPED
+                .iter()
+                .all(|(at, end)| (at.load(Relaxed) == 0) == (end.load(Relaxed) == 0))
+        );
     }
 
     #[test]

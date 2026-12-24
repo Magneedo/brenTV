@@ -2,7 +2,7 @@
 """Runs the comparison of docs/STORAGE.md.
 
 measure.py WHAT SET WAY...   prints a table and adds the numbers to results.json
-WHAT: make, answers, start, cold, read, write, refresh, crowd
+WHAT: make, start, cold, read, write, refresh, crowd, check
 Build first: cargo build --release. Run it in a folder on the disk to be
 measured, with the program in $STORAGE, and SETS as below in it.
 """
@@ -29,8 +29,9 @@ def run(*args):
 
 
 def evict(folder):
-    """Has the system forget what it keeps of the files in memory."""
-    for path in [PROGRAM, *(os.path.join(folder, f) for f in os.listdir(folder))]:
+    """Has the system forget what it keeps of the files in memory. Only one way
+    has SQLite outside of the program."""
+    for path in [PROGRAM, os.path.realpath("/usr/lib/libsqlite3.so.0"), *(os.path.join(folder, f) for f in os.listdir(folder))]:
         if os.path.isfile(path):
             file = os.open(path, os.O_RDONLY)
             os.fsync(file)
@@ -114,6 +115,8 @@ def main():
         results = starts(name, ways, times or 40, what == "cold")
     elif what == "read":
         results = each(name, ways, times or 5, lambda way: run("read", way, folder(name, way)))
+    elif what == "check":
+        results = each(name, ways, times or 5, lambda way: run("check", way, fresh(name, way)))
     elif what == "write":
         results = each(name, ways, times or 3, lambda way: run("write", way, fresh(name, way), 100))
     elif what == "refresh":

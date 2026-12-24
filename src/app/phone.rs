@@ -446,15 +446,12 @@ impl App {
             .filter(|d| d.state == Loaded::Completed)
         {
             if Path::new(&job.file).exists() {
-                old.extend(job.original.take_if(|old| **old != job.file));
+                let original = job.original.take_if(|old| **old != job.file);
+                old.extend(original.map(PathBuf::from));
             }
         }
         if !old.is_empty() {
-            self.store.touch();
-            self.store.save();
-            jobs::run(jobs::Kind::Write, move || {
-                old.iter().for_each(|o| drop(std::fs::remove_file(o)))
-            });
+            self.store.remove_later(old);
         }
         if let Some(page) = self.page::<files::Files>() {
             page.stale = true;
@@ -557,8 +554,7 @@ impl App {
         self.keep_position();
         self.active(false);
         self.sync_rest();
-        self.store.touch();
-        self.store.save();
+        self.store.finish();
     }
 
     /// The system gives no more time in the background.

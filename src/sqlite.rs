@@ -56,7 +56,7 @@ functions! {
     number = sqlite3_column_int64(Handle, c_int) -> i64;
     blob = sqlite3_column_blob(Handle, c_int) -> *const u8;
     bytes = sqlite3_column_bytes(Handle, c_int) -> c_int;
-    code = sqlite3_errcode(Handle) -> c_int;
+    code = sqlite3_extended_errcode(Handle) -> c_int;
     error = sqlite3_errmsg(Handle) -> *const c_char;
 }
 
@@ -68,11 +68,13 @@ pub struct Trouble {
 }
 
 impl Trouble {
-    /// The file is not a whole database.
+    /// The file is not a whole database, or the disk cannot read it.
     pub fn is_damage(&self) -> bool {
         const CORRUPT: c_int = 11;
         const NOT_ONE: c_int = 26;
-        matches!(self.code & 0xff, CORRUPT | NOT_ONE)
+        const CANNOT_READ: c_int = 10 | 1 << 8;
+        const BAD_SUM: c_int = 10 | 33 << 8;
+        matches!(self.code & 0xff, CORRUPT | NOT_ONE) || matches!(self.code, CANNOT_READ | BAD_SUM)
     }
 }
 

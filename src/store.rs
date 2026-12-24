@@ -3,7 +3,7 @@
 //! interface's thread; other threads get copies of what they need.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -123,8 +123,8 @@ pub struct Store {
     pub folder: PathBuf,
     pub state: State,
     parts: Vec<Part>,
-    /// Sources with a list that cannot be read.
-    pub damaged: Vec<u32>,
+    /// Sources and kinds whose list is damaged, until a new one comes.
+    pub damaged: BTreeSet<(u32, u8)>,
     /// All rows in the order of their names, byte by byte.
     by_name: OnceCell<Vec<u32>>,
     pub groups: Vec<Group>,
@@ -139,7 +139,7 @@ pub struct Store {
     changed: bool,
     /// Lists came or went since.
     moved: bool,
-    save: Option<Arc<Mutex<Save>>>,
+    pub(crate) save: Option<Arc<Mutex<Save>>>,
     /// Hashes of the parts of the state as they are saved.
     saved: HashMap<String, u64>,
     /// Sources removed since.
@@ -193,7 +193,7 @@ impl Store {
             folder: folder.into(),
             state,
             parts: vec![],
-            damaged: vec![],
+            damaged: BTreeSet::new(),
             by_name: OnceCell::new(),
             groups: vec![],
             rows: vec![],
@@ -243,13 +243,12 @@ impl Store {
     /// Opens the files of all sources anew.
     pub fn load(&mut self) {
         self.parts.clear();
-        self.damaged.clear();
         for source in &self.state.sources {
             for kind in (0..3).filter(|k| source.imports[*k as usize]) {
                 let path = Part::path(&self.folder, source.id, kind);
                 match Part::open(&path, source.id, kind) {
                     Ok(part) => self.parts.push(part),
-                    Err(_) if path.exists() => self.damaged.push(source.id),
+                    Err(_) if path.exists() => drop(self.damaged.insert((source.id, kind))),
                     Err(_) => {}
                 }
             }
@@ -383,7 +382,36 @@ impl Store {
         }
         jobs::run(jobs::Kind::Write, move || {
             let mut save = save.lock().unwrap_or_else(|e| e.into_inner());
-            tell(save.write(&changes));
+            tell(save.write(&changes).and_then(|()| save.back_up()));
+        });
+    }
+
+    /// Waits until all is saved, before the app ends. If the database turns
+    /// out damaged, all of it is saved to a new one.
+    pub fn finish(&mut self) {
+        self.touch();
+        self.save();
+        jobs::finish();
+        let damaged = |s: &Arc<Mutex<Save>>| s.try_lock().is_ok_and(|s| s.damaged && !s.good);
+        if self.save.as_ref().is_some_and(damaged) {
+            self.not_saved();
+            self.touch();
+            self.save();
+            jobs::finish();
+        }
+    }
+
+    /// Removes files that the state no longer names, once that is saved.
+    pub fn remove_later(&mut self, files: Vec<PathBuf>) {
+        self.touch();
+        self.save();
+        let Some(save) = self.save.clone().filter(|_| self.broken.is_none()) else {
+            return;
+        };
+        jobs::run(jobs::Kind::Write, move || {
+            if save.lock().unwrap_or_else(|e| e.into_inner()).good {
+                files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+            }
         });
     }
 
@@ -458,6 +486,7 @@ impl Store {
             .parts
             .iter()
             .filter(|p| p.source == source && p.count > 0)
+            .filter(|p| !self.damaged.contains(&(source, p.kind)))
         {
             marks[part.kind as usize] = Some(part.mark);
         }
@@ -1220,6 +1249,8 @@ impl Store {
         source.id = self.state.next;
         self.state.next += 1;
         let id = source.id;
+        // Left behind by one that a restored library no longer knows.
+        self.remove_lists(id);
         self.state.sources.push(source);
         self.touch();
         id
@@ -1234,12 +1265,17 @@ impl Store {
         state.groups.retain(|m| m.key.source != id);
         state.overrides.retain(|o| o.key.source != id);
         state.sync.unmatched = None;
-        for kind in 0..3 {
-            let _ = std::fs::remove_file(Part::path(&self.folder, id, kind));
-        }
-        let _ = std::fs::remove_dir_all(self.shows(id));
+        self.remove_lists(id);
         self.changed = true;
         self.load();
+    }
+
+    fn remove_lists(&mut self, id: u32) {
+        for kind in 0..3 {
+            let _ = std::fs::remove_file(Part::path(&self.folder, id, kind));
+            self.damaged.remove(&(id, kind));
+        }
+        let _ = std::fs::remove_dir_all(self.shows(id));
     }
 
     /// Takes what an import brought. False if the source was changed or
@@ -1269,7 +1305,10 @@ impl Store {
             for (kind, file) in new.files.iter().enumerate() {
                 let path = Part::path(&self.folder, source.id, kind as u8);
                 match file {
-                    Some(file) => changed |= std::fs::rename(file, &path).is_ok(),
+                    Some(file) if std::fs::rename(file, &path).is_ok() => {
+                        self.damaged.remove(&(source.id, kind as u8));
+                        changed = true;
+                    }
                     None if !source.imports[kind] => {
                         changed |= std::fs::remove_file(&path).is_ok();
                     }
