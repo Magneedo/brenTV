@@ -39,14 +39,14 @@ Application Support on iOS.
 - **`<source>-live`, `-movies`, `-series`**: a provider's lists, one file per
   kind. A file holds plain columns (`catalog.rs`): numbers, where names end, all
   names in one run, and only the columns the provider fills. It is mapped into
-  memory, so opening one of any size takes a tenth of a millisecond. A checksum
-  tells whether it is whole. Searching looks through the run of names. Addresses of an Xtream account are
-  put together when they are needed and are not in the file.
+  memory, so opening one costs next to nothing at any size. A checksum tells
+  whether it is whole. Searching looks through the run of names. Addresses of an
+  Xtream account are put together when they are needed and are not in the file.
 - **`state.sqlite`**: sources, favorites, history, positions, settings,
   recordings, downloads and hidden entries. An entry a person did something with
   is a row (`save.rs`), so a new position writes that row and no more. A change
   is on the disk before anything else counts on it.
-- **`state.backup`**: a copy of it, checked and made once a day.
+- **`state.backup`**: a copy of it, made once a day after a check of the whole.
 - **`<source>-episodes/`**: one file for each series that was opened.
 
 What a person did with an entry is kept by the provider's own identity for it
@@ -57,9 +57,13 @@ Lists can be fetched again, and what a person did can't, which is why they are
 kept in different ways. [STORAGE.md](STORAGE.md) compares both ways, and has the
 measurements.
 
-A damaged list is removed and fetched again. A damaged `state.sqlite` is put
-aside, and the copy takes its place. If it can't be opened for another reason,
-or is from a newer version, the program says so and writes nothing.
+A damaged list is fetched again, and stays until the new one is there. What a
+failing disk can't read of a mapped file would end the program; `catalog.rs`
+catches that and puts zeros there, which the checksum then finds. A damaged
+`state.sqlite` is put aside, and the copy takes its place. If the damage shows
+while the program runs, all of it is still in memory and goes into a new file.
+If it can't be opened for another reason, or is from a newer version, the
+program says so and writes nothing.
 
 ### Refresh
 

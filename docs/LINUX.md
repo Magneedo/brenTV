@@ -128,8 +128,8 @@ mpv takes the place of brenTV while it plays with this rule, which
   wrong output, add `--gpu-context=wayland` to the extra arguments.
 - **mpv doesn't start:** check `mpv --version` and the extra arguments.
 - **The library is damaged:** brenTV goes back to its copy of the day before and
-  says so. The damaged file stays beside it as `state.damaged-<time>`. Lists are
-  fetched again. If the library can't be opened for another reason, brenTV says
+  says so. The damaged file stays beside it as `state.damaged-<time>`. Damaged
+  lists are fetched again. If the library can't be opened for another reason, brenTV says
   so and changes nothing.
 
 The files are in `~/.local/share/xyz.brendynmarroquin.brentv`, which only you can
