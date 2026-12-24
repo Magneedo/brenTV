@@ -11,8 +11,10 @@
 /// `home` is the app's own folder, `data` the one in it for what it keeps.
 void br_start(const char *home, const char *data);
 /// The screen has this many pixels, `scale` of them to a point. `insets` are
-/// the top, right, bottom and left taken by the system.
-void br_resize(int32_t width, int32_t height, float scale, const float *insets, float keyboard);
+/// the top, right, bottom and left taken by the system; `text` is how much
+/// larger than usual the person wants text.
+void br_resize(int32_t width, int32_t height, float scale, float text, const float *insets,
+               float keyboard);
 
 enum { BR_MOVE, BR_DOWN, BR_UP, BR_CANCEL, BR_LEAVE, BR_SECONDARY, BR_WHEEL, BR_WHEEL_END, BR_ZOOM };
 /// Finger 0 is a mouse. For a wheel, x and y say how far it moved.
@@ -54,7 +56,9 @@ typedef struct {
     uint64_t id;
     float x, y, width, height, size;
     const char *text, *hint;
-    bool secret, address;
+    bool secret;
+    /// 0 for text, 1 for an address, 2 for numbers.
+    int32_t keys;
 } br_field;
 /// The text field to show, or null. It is valid until the next call.
 const br_field *br_field_shown(void);

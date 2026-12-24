@@ -37,15 +37,16 @@ Linux (x86_64) and an unsigned app for iOS 15 or later.
 **Linux.** Unpack the archive and run `./install.sh`. It installs to `~/.local`;
 `PREFIX=/usr/local ./install.sh` installs elsewhere, and
 `./install.sh --uninstall` removes it again. You need a Wayland desktop, mpv,
-libcurl and fontconfig, and ffmpeg for recordings. More in
+libcurl, SQLite and fontconfig, and ffmpeg for recordings. More in
 [docs/LINUX.md](docs/LINUX.md).
 
 **iPhone and iPad.** Sign and install the IPA with a tool such as
 [SideStore](https://sidestore.io). More in [docs/IOS.md](docs/IOS.md).
 
-**From source.** With Rust and Python, `scripts/package-linux.sh` builds the
-Linux package into `dist/`; `cargo run --release` just runs the program. On a
-Mac with Xcode, `scripts/build-ios.sh` builds the IPA.
+**From source.** With Rust, a C compiler for linking and Python,
+`scripts/package-linux.sh` builds the Linux package into `dist/`;
+`cargo run --release` just runs the program. On a Mac with Xcode,
+`scripts/build-ios.sh` builds the IPA.
 
 ## Use
 
@@ -53,9 +54,10 @@ The first start asks for your provider: the address, user name and password of
 an Xtream account, or a playlist. Add more under Settings → Sources, where you
 can also refresh them.
 
-Every channel has a menu (⋮, right-click or a long press) with favorites, other
-feeds, the guide, recording and hiding. On Linux, `?` lists all keys: `/`
-searches, `1`–`8` change pages, `F` stars, `G` opens the guide, `R` records.
+Every channel has a menu (⋮, right-click or a long press) with favorites, the
+guide, recording and hiding. On Linux, `?` lists all keys: `/` searches,
+`1`–`7` change pages, `F` stars, `G` opens the guide, `R` records. In the
+players `a` changes to other feeds of the channel.
 
 Settings → Private sync connects your devices. Automatic sync needs a web folder
 of yours that answers GET and PUT; [how it works](docs/ARCHITECTURE.md#automatic-sync)
@@ -70,8 +72,8 @@ says what the server can see.
 | `ios/` | The Swift shell, Apple's player and the converter |
 | `linux/` | Installer and desktop entry |
 | `scripts/` | Packaging for both systems |
-| `tests/`, `examples/` | Tests of the library, and a benchmark |
-| `docs/` | [Linux](docs/LINUX.md), [iOS](docs/IOS.md), [architecture](docs/ARCHITECTURE.md), [benchmarks](docs/BENCHMARKS.md) |
+| `tests/`, `examples/`, `bench/` | Tests of the library, and benchmarks |
+| `docs/` | [Linux](docs/LINUX.md), [iOS](docs/IOS.md), [architecture](docs/ARCHITECTURE.md), [storage](docs/STORAGE.md), [benchmarks](docs/BENCHMARKS.md) |
 
 ## Related
 

@@ -15,6 +15,7 @@ esac
 
 if [ "$*" = --uninstall ]; then
     rm -rf "$lib" "$prefix/bin/brentv" "$entry" "$icon"
+    echo "brenTV is removed. Your library, with its logins, stays in ~/.local/share/$app"
 else
     mkdir -p "$prefix/lib" "$prefix/bin" "${entry%/*}" "${icon%/*}"
     # Complete before it takes the place of the old one, which may be running.

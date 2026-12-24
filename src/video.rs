@@ -131,7 +131,7 @@ impl Video {
         size: (i32, i32),
         shown: impl FnOnce() + Send + 'static,
     ) -> Result<Video> {
-        let missing = "The embedded player needs libmpv: install mpv";
+        let missing = "The embedded player needs libmpv, from the package mpv, libmpv2 or mpv-libs";
         let mpv = Mpv::load(&[c"libmpv.so.2", c"libmpv.so.1"]).context(missing)?;
         let egl = Egl::load(&[c"libEGL.so.1"]).context("libEGL is missing")?;
         let window =

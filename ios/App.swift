@@ -36,13 +36,21 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
     // Time to finish what is being written.
     let task = UIApplication.shared.beginBackgroundTask()
     br_active(false)
+    Screen.main.canvas.isHere = false
     Screen.main.canvas.rest()
+    Screen.main.canvas.look()
     UIApplication.shared.endBackgroundTask(task)
   }
 
   func sceneWillEnterForeground(_ scene: UIScene) {
+    askForTime()
     br_active(true)
+    Screen.main.canvas.isHere = true
     Screen.main.canvas.wake()
+  }
+
+  func sceneDidDisconnect(_ scene: UIScene) {
+    (window?.rootViewController as? Screen)?.canvas.end()
   }
 }
 
@@ -94,13 +102,15 @@ final class Screen: UIViewController, UIDocumentPickerDelegate {
   }
 }
 
-final class Canvas: UIView, UITextFieldDelegate {
+final class Canvas: UIView, UITextFieldDelegate, UIScrollViewDelegate {
   /// Pictures of the screen, and the number of the frame each holds.
   private var surfaces: [(picture: IOSurface, frame: Int)] = []
   private var count = 0
   private var link: CADisplayLink!
   private var timer: Timer?
   private var keyboard: CGFloat = 0
+  /// Whether somebody can see it.
+  var isHere = true
   private var field: (id: UInt64, view: UITextField)?
   private var spots: [Spot] = []
 
@@ -127,6 +137,14 @@ final class Canvas: UIView, UITextFieldDelegate {
       addGestureRecognizer(gesture)
     }
 
+    // Only there to be told of a tap on the status bar.
+    let top = UIScrollView()
+    top.contentSize = CGSize(width: 1, height: 100)
+    top.contentOffset.y = 50
+    top.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+    top.delegate = self
+    addSubview(top)
+
     let news = NotificationCenter.default
     news.addObserver(
       self, selector: #selector(moveKeyboard),
@@ -134,7 +152,21 @@ final class Canvas: UIView, UITextFieldDelegate {
     news.addObserver(
       self, selector: #selector(listen),
       name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
+    news.addObserver(
+      self, selector: #selector(resizeText),
+      name: UIContentSizeCategory.didChangeNotification, object: nil)
     listen()
+  }
+
+  /// Its window is gone; another one may come.
+  func end() {
+    link.invalidate()
+    timer?.invalidate()
+  }
+
+  func scrollViewShouldScrollToTop(_ view: UIScrollView) -> Bool {
+    key(0xf729)
+    return false
   }
 
   required init?(coder: NSCoder) { nil }
@@ -164,12 +196,26 @@ final class Canvas: UIView, UITextFieldDelegate {
     let i = safeAreaInsets
     let insets = [i.top, i.right, i.bottom, i.left].map(Float.init)
     let (width, height) = (bounds.width * scale, bounds.height * scale)
-    br_resize(Int32(width.rounded()), Int32(height.rounded()), Float(scale), insets, Float(keyboard))
+    let text = UIFontMetrics.default.scaledValue(for: 16) / 16
+    br_resize(
+      Int32(width.rounded()), Int32(height.rounded()), Float(scale), Float(text), insets,
+      Float(keyboard))
+  }
+
+  @objc private func resizeText() {
+    resize()
+    wake()
   }
 
   /// Something may have changed: looks again at the next frame.
   func wake() {
-    link.isPaused = false
+    if isHere {
+      link.isPaused = false
+    } else {
+      // No frames come in the background, where sound and the small picture
+      // go on.
+      DispatchQueue.main.async { [self] in look() }
+    }
   }
 
   /// Gives back the memory only needed while things move.
@@ -177,16 +223,17 @@ final class Canvas: UIView, UITextFieldDelegate {
     surfaces.removeAll { $0.frame != count }
   }
 
-  @objc private func look() {
+  @objc func look() {
     timer?.invalidate()
     let due = br_next()
     if due >= 0, due < 0.004 { br_tick() }
-    if br_settle() { paint() }
-    showField()
+    if br_settle(), isHere { paint() }
+    if isHere { showField() }
     let next = br_next()
-    link.isPaused = next < 0 || next > 0.02
+    link.isPaused = !isHere || next < 0 || next > 0.02
     guard link.isPaused else { return }
-    timer = Timer(timeInterval: next < 0 ? 2 : next, repeats: false) { [weak self] _ in
+    let wait = next < 0 ? 2 : isHere ? next : max(next, 1)
+    timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
       next < 0 ? self?.rest() : self?.wake()
     }
     RunLoop.main.add(timer!, forMode: .common)
@@ -313,7 +360,7 @@ final class Canvas: UIView, UITextFieldDelegate {
         default: nil
         }
       // A text field gets the others itself.
-      if field != nil, named != 0x1b { continue }
+      if field != nil, named != 0x1b, named != 0x09 { continue }
       let character = pressed.modifierFlags.intersection([.control, .command]).isEmpty
         ? pressed.characters : pressed.charactersIgnoringModifiers
       guard let code = named ?? character.unicodeScalars.first?.value else { continue }
@@ -344,20 +391,29 @@ final class Canvas: UIView, UITextFieldDelegate {
       }
       return
     }
+    // The core's go as soon as it is asked again, which the keyboard does.
+    let text = String(cString: wanted.text)
     if field?.id != wanted.id {
       field?.view.removeFromSuperview()
       let view = line(wanted)
       field = (wanted.id, view)
       addSubview(view)
-      view.text = String(cString: wanted.text)
+      view.text = text
       view.becomeFirstResponder()
+      spots = []
+      if UIAccessibility.isVoiceOverRunning { readAgain() }
     }
     guard let view = field?.view else { return }
     view.frame = CGRect(
       x: CGFloat(wanted.x), y: CGFloat(wanted.y), width: CGFloat(wanted.width),
       height: CGFloat(wanted.height))
     view.font = .systemFont(ofSize: CGFloat(wanted.size))
-    let text = String(cString: wanted.text)
+    if view.isSecureTextEntry != wanted.secret {
+      view.isSecureTextEntry = wanted.secret
+      // The first key would remove it otherwise.
+      view.text = ""
+      view.insertText(text)
+    }
     if view.markedTextRange == nil, text != view.text { view.text = text }
   }
 
@@ -369,7 +425,7 @@ final class Canvas: UIView, UITextFieldDelegate {
       string: String(cString: wanted.hint),
       attributes: [.foregroundColor: UIColor(white: 0x88 / 255, alpha: 1)])
     view.isSecureTextEntry = wanted.secret
-    view.keyboardType = wanted.address ? .URL : .default
+    view.keyboardType = [.default, .URL, .numbersAndPunctuation][Int(wanted.keys)]
     view.keyboardAppearance = .dark
     view.autocapitalizationType = .none
     view.autocorrectionType = .no
@@ -429,6 +485,14 @@ final class Canvas: UIView, UITextFieldDelegate {
         && $0.accessibilityFrameInContainerSpace == $1.accessibilityFrameInContainerSpace
     }
     if same { return }
+    if !spots.isEmpty, found.elementsEqual(spots, by: { $0.id == $1.id }) {
+      // The same things say something else, or moved: whoever is on one stays.
+      for (new, old) in zip(found, spots) {
+        old.accessibilityLabel = new.accessibilityLabel
+        old.accessibilityFrameInContainerSpace = new.accessibilityFrameInContainerSpace
+      }
+      return
+    }
     spots = found
     accessibilityElements = spots + [field?.view].compactMap { $0 }
     UIAccessibility.post(notification: .layoutChanged, argument: nil)

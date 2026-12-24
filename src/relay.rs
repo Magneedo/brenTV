@@ -162,6 +162,8 @@ struct Pipe {
     flow: Mutex<Flow>,
     news: Condvar,
     stop: AtomicBool,
+    /// The place in the file it was asked from.
+    from: i64,
 }
 
 #[derive(Default)]
@@ -176,8 +178,11 @@ struct Flow {
 const AHEAD: usize = 8 << 20;
 
 impl Pipe {
-    fn open(url: &str, headers: &[String; 3], from: i64) -> Arc<Pipe> {
-        let pipe = Arc::new(Pipe::default());
+    fn open(url: &str, headers: &[String; 3], live: bool, from: i64) -> Arc<Pipe> {
+        let pipe = Arc::new(Pipe {
+            from,
+            ..Default::default()
+        });
         let (own, url, headers) = (pipe.clone(), url.to_string(), headers.clone());
         std::thread::spawn(move || {
             let [referrer, agent, origin] = &headers;
@@ -185,7 +190,9 @@ impl Pipe {
             let all = [
                 ("Referer", &referrer[..]),
                 ("Origin", origin),
-                ("Range", if from > 0 { &range } else { "" }),
+                // Also from the start: the answer tells whether one can move
+                // about in a file.
+                ("Range", if live { "" } else { &range }),
             ];
             let request = Request {
                 agent,
@@ -251,7 +258,11 @@ pub struct Source {
     part: (Vec<u8>, usize),
     at: i64,
     pub size: Option<i64>,
+    /// It can be read from any place.
+    pub can_seek: bool,
     failures: u32,
+    /// Set when it broke off and didn't come back.
+    pub cut: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
     /// It has to be known by then what it is.
     pub until: Option<Instant>,
@@ -270,7 +281,9 @@ impl Source {
             part: Default::default(),
             at: 0,
             size: None,
+            can_seek: false,
             failures: 0,
+            cut: Default::default(),
             stop,
             until: None,
         }
@@ -294,7 +307,7 @@ impl Source {
     pub fn look(&mut self) -> Result<Program> {
         let pipe = self
             .pipe
-            .insert(Pipe::open(&self.url, &self.headers, 0))
+            .insert(Pipe::open(&self.url, &self.headers, true, 0))
             .clone();
         let mut until = Instant::now() + Duration::from_secs(22);
         let (mut probe, mut head) = (Probe::default(), vec![]);
@@ -349,7 +362,10 @@ impl Source {
                 return Some(0);
             }
             let Some(pipe) = self.pipe.clone() else {
-                if self.failures >= 5 {
+                // A film that began well is worth a minute.
+                let most = if self.live || self.at == 0 { 5 } else { 60 };
+                if self.failures >= most {
+                    self.cut.store(true, Relaxed);
                     return None;
                 }
                 let until = Instant::now() + Duration::from_secs(self.failures.min(1).into());
@@ -357,7 +373,7 @@ impl Source {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let from = if self.live { 0 } else { self.at };
-                self.pipe = Some(Pipe::open(&self.url, &self.headers, from));
+                self.pipe = Some(Pipe::open(&self.url, &self.headers, self.live, from));
                 continue;
             };
             let mut flow = pipe.flow();
@@ -366,9 +382,12 @@ impl Source {
                     .header("content-range")
                     .and_then(|r| r.rsplit('/').next()?.parse().ok());
                 match answer.status {
-                    206 => self.size = total,
-                    // It can't be entered in the middle.
-                    _ if self.at > 0 && self.size.is_none() => return None,
+                    206 => (self.size, self.can_seek) = (total, true),
+                    // It begins at the beginning again.
+                    _ if pipe.from > 0 => {
+                        self.cut.store(true, Relaxed);
+                        return None;
+                    }
                     _ => self.size = answer.length(),
                 }
             }

@@ -68,6 +68,20 @@ pub fn server(url: &str) -> Option<String> {
     })
 }
 
+/// An address with its server written as everywhere else. Other devices know a
+/// source by its address, however somebody typed it.
+pub fn typed(url: &str) -> String {
+    let whole = |p: Parts, server: String| {
+        let (scheme, host) = server.split_once("://")?;
+        let rest = [p.user, host, p.path, p.query, p.fragment].concat();
+        Some(format!("{scheme}://{rest}"))
+    };
+    let parts = parts(url).zip(server(url));
+    parts
+        .and_then(|(p, server)| whole(p, server))
+        .unwrap_or(url.into())
+}
+
 /// Escapes what must not stand in an address as it is.
 fn escape(out: &mut String, text: &str, also: &str) {
     for b in text.bytes() {
@@ -183,6 +197,18 @@ mod tests {
             assert_eq!(join(base, href).as_deref(), Some(whole), "{href}");
         }
         assert_eq!(join("no address", "a"), None);
+    }
+
+    #[test]
+    fn typed_addresses_have_one_form() {
+        for (typed, whole) in [
+            ("HTTP://Tv.Example:80", "http://tv.example"),
+            ("https://Me:Pw@A.b:443/G?x=Y#z", "https://Me:Pw@a.b/G?x=Y#z"),
+            ("http://a.b:8080/L.m3u", "http://a.b:8080/L.m3u"),
+            ("nothing", "nothing"),
+        ] {
+            assert_eq!(super::typed(typed), whole);
+        }
     }
 
     #[test]

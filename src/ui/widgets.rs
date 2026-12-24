@@ -189,8 +189,22 @@ impl Ui {
 
     /// A row with an icon, a title and a second line.
     pub fn tile(&mut self, id: Id, r: Rect, icon: char, title: &str, more: &str) -> Tap {
+        self.tile_before(id, r, icon, title, more, 0.0)
+    }
+
+    /// The same with room at the right for something else.
+    pub fn tile_before(
+        &mut self,
+        id: Id,
+        r: Rect,
+        icon: char,
+        title: &str,
+        more: &str,
+        after: f32,
+    ) -> Tap {
         let tap = self.row(id, r, false);
         let mut inside = r.inset(16.0, 0.0);
+        inside.cut_right(after);
         if icon != '\0' {
             let place = inside.cut_left(40.0);
             self.icon(rect(place.x, place.y, 24.0, place.h), icon, 24.0, DIM);
@@ -199,7 +213,17 @@ impl Ui {
         tap
     }
 
+    /// A title that is too long takes two smaller lines.
     pub fn two_lines(&mut self, mut r: Rect, title: &str, more: &str) {
+        if self.sees(r) && self.fonts.width(Style::new(16.0), title) > r.w {
+            let layout = self.wrap(title, Style::new(14.0), TEXT, r.w, 2);
+            let below = if more.is_empty() { 0.0 } else { 16.0 };
+            r = r.center(r.w, layout.height + below);
+            self.say(r, title);
+            self.draw(&layout, r.x, r.y);
+            self.label(r.cut_bottom(below), more, Style::new(12.0), DIM);
+            return;
+        }
         if more.is_empty() {
             self.label(r, title, Style::new(16.0), TEXT);
             return;
@@ -429,15 +453,9 @@ impl Ui {
             });
             self.page_keys(id, view);
         }
-        let pull = (self.scrolls[&id].pull * 0.5).min(PULL * 0.6);
-        if pull > 0.0 {
-            let icon = rect(view.x, view.y + pull - 34.0, view.w, 28.0);
-            let color = if pull >= PULL * 0.5 { TEXT } else { DIM };
-            self.clipped(view, |ui| ui.icon(icon, icons::SYNC, 24.0, color));
-        }
         let outer = self.scroll.replace(id);
         let result = self.clipped(view, |ui| {
-            body(ui, rect(view.x, view.y - offset + pull, view.w, height))
+            body(ui, rect(view.x, view.y - offset, view.w, height))
         });
         self.scroll = outer;
         if max > 0.0 {
@@ -620,8 +638,13 @@ impl Ui {
         let content = self.id(("content", id));
         let known = self.heights.get(&content).copied().unwrap_or(100.0);
         let mut room = self.window();
-        room.cut_top(self.insets[0] + 24.0);
-        room.cut_bottom(self.insets[2].max(self.keyboard) + if low { 8.0 } else { 24.0 });
+        let edge = if low || self.keyboard > 0.0 {
+            8.0
+        } else {
+            24.0
+        };
+        room.cut_top(self.insets[0] + if low { 24.0 } else { edge });
+        room.cut_bottom(self.insets[2].max(self.keyboard) + edge);
         let height = (known + foot + 2.0 * pad).min(room.h);
         let width = width.min(room.w - 16.0);
         let mut place = room.center(width, height);
@@ -667,13 +690,29 @@ impl Ui {
     ) -> Option<Option<usize>> {
         const ROW: f32 = 44.0;
         let style = Style::new(15.0);
+        let (head, items) = match items {
+            [first, rest @ ..] if first.value == HEAD => (Some(&first.label), rest),
+            _ => (None, items),
+        };
         let icons = items.iter().any(|i| i.icon != '\0') || selected.is_some();
         let widest = items.iter().map(|i| self.fonts.width(style, &i.label));
         let widest = widest.fold(0.0, f32::max);
         let width = widest + 34.0 + if icons { 36.0 } else { 0.0 };
         let window = self.window().inset(8.0, 8.0);
         let width = width.ceil().max(112.0).max(at.w.min(280.0)).min(window.w);
-        let all = items.len() as f32 * ROW;
+        // All of a name, over what can be done with it.
+        let head = head.map(|name| {
+            let small = Style::new(14.0);
+            let room = (self.fonts.width(small, name) + 2.0)
+                .min(320.0)
+                .min(window.w - 32.0);
+            (name, self.wrap(name, small, DIM, room.max(width - 32.0), 6))
+        });
+        let above = head.as_ref().map_or(0.0, |h| h.1.height + 18.0);
+        let width = head
+            .as_ref()
+            .map_or(width, |h| width.max(h.1.width.ceil() + 32.0));
+        let all = above + items.len() as f32 * ROW;
         let height = (all + 12.0).min(window.h);
         let y = match at.bottom() + height <= window.bottom() {
             true => at.bottom(),
@@ -691,7 +730,12 @@ impl Ui {
             self.set_offset(list, first);
         }
         let closed = self.panel(id, rect(x, y, width, height), 0.0, |ui, r| {
-            ui.scroll(list, r.inset(BORDER, 6.0), all, |ui, r| {
+            ui.scroll(list, r.inset(BORDER, 6.0), all, |ui, mut r| {
+                let top = r.cut_top(above);
+                if let Some((name, layout)) = &head {
+                    ui.say(top, name);
+                    ui.draw(layout, top.x + 14.0, top.y + 8.0);
+                }
                 for (i, item) in items.iter().enumerate() {
                     let place = rect(r.x, r.y + i as f32 * ROW, r.w, ROW);
                     let row = ui.id(i);
@@ -745,7 +789,10 @@ impl Ui {
         self.draw(&layout, place.x + 16.0, place.y + 14.0);
         if room > 0.0 {
             let r = rect(place.right() - room, place.y, room, h);
-            let tap = self.sense(TOAST, r, TAP);
+            let tap = self.sense(TOAST, r, TAP | FOCUS);
+            if tap.focused {
+                self.border(r.inset(6.0, 6.0), 8.0, TEXT, BORDER);
+            }
             let color = if tap.over { TEXT } else { DIM };
             self.label_at(r, button, style.bold(), color, Align::Center);
         }

@@ -9,6 +9,8 @@ pub struct Field {
     cursor: usize,
     anchor: usize,
     offset: f32,
+    /// A secret that the person wants to read.
+    open: bool,
     past: Vec<(String, usize)>,
 }
 
@@ -18,8 +20,7 @@ pub struct FieldLook<'a> {
     pub hint: &'a str,
     pub icon: Option<char>,
     pub secret: bool,
-    /// An address, not prose.
-    pub address: bool,
+    pub keys: Keys,
     /// Room at the right for something else.
     pub after: f32,
 }
@@ -44,7 +45,10 @@ impl Field {
     }
 
     pub fn set(&mut self, text: &str) {
-        *self = Field::new(text);
+        *self = Field {
+            open: self.open,
+            ..Field::new(text)
+        };
     }
 
     pub fn select_all(&mut self) {
@@ -111,7 +115,7 @@ impl Field {
 
 impl Ui {
     /// A text field. Tells when its text was changed or confirmed.
-    pub fn field(&mut self, id: Id, r: Rect, f: &mut Field, look: FieldLook) -> Option<Typed> {
+    pub fn field(&mut self, id: Id, r: Rect, f: &mut Field, mut look: FieldLook) -> Option<Typed> {
         f.cursor = f.cursor.min(f.text.len());
         f.anchor = f.anchor.min(f.text.len());
         let tap = self.sense(id, r, TAP | DRAG | FOCUS | WRITE);
@@ -124,16 +128,31 @@ impl Ui {
             self.icon(rect(place.x - 2.0, place.y, 24.0, place.h), icon, 24.0, DIM);
         }
         inside.cut_right(look.after);
+        if look.secret {
+            let place = inside.cut_right(36.0);
+            let (icon, tip) = match f.open {
+                true => (icons::VISIBILITY_OFF, "Hide"),
+                false => (icons::VISIBILITY, "Show"),
+            };
+            if self.scoped(id, |ui| ui.icon_button(place, icon, tip)) {
+                f.open = !f.open;
+                self.again = true;
+                if !self.phone {
+                    self.focus_on(id);
+                }
+            }
+            look.secret = !f.open;
+        }
         let mut result = None;
         if self.phone {
-            if active {
+            if active && self.sees(inside) {
                 self.native = Some(Native {
                     id,
                     rect: inside,
                     text: f.text.clone(),
                     hint: look.hint.into(),
                     secret: look.secret,
-                    address: look.address,
+                    keys: look.keys,
                 });
                 if let Some(text) = self.replace.take().filter(|t| *t != f.text) {
                     f.set(&text);

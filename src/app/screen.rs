@@ -43,11 +43,9 @@ pub struct Screen {
     asked: f64,
     /// What part of the window the menu takes from the picture.
     inset: f32,
-    /// The channel the list of the menu was opened at.
-    shown: Option<usize>,
-    /// Chosen tracks.
-    tracks: [String; 2],
-    of: u64,
+    /// What played when the list of the menu was last looked at, and where
+    /// that is in it.
+    shown: Option<(u64, usize)>,
     run: u32,
     /// The menu was just opened: the keyboard goes to what is chosen there.
     arrive: bool,
@@ -111,7 +109,7 @@ impl Screen {
         if (!self.menu && ui.pressed(Key::Tab)) || ui.pressed(Key::Menu) {
             self.toggle_menu(ui);
         }
-        if ui.pressed(Key::Char('q')) || ui.pressed(Key::Char('Q')) {
+        if ui.pressed(Key::Char('q')) {
             self.close(app);
         }
         if digits && ui.pressed(Key::Enter) {
@@ -121,11 +119,12 @@ impl Screen {
             || ui.pressed(Key::Char('p'))
             || ui.pressed(Key::PlayPause)
         {
-            app.player.send(serde_json::json!(["cycle", "pause"]));
+            app.play_or_pause();
         }
-        for (key, pause) in [(Key::Play, false), (Key::Pause, true)] {
-            if ui.pressed(key) {
-                app.player.set("pause", pause);
+        let paused = app.player.is_paused();
+        for (key, changes) in [(Key::Play, paused), (Key::Pause, !paused)] {
+            if ui.pressed(key) && changes {
+                app.play_or_pause();
             }
         }
         if ui.pressed(Key::Char('m')) {
@@ -138,13 +137,17 @@ impl Screen {
             self.toggle_fill(app);
         }
         let shortcuts = app.store.state.settings.shortcuts;
+        let feed = if ui.mods.shift {
+            "feed-prev"
+        } else {
+            "feed-next"
+        };
         for (key, what) in [
             (Key::PageUp, "next"),
             (Key::Next, "next"),
             (Key::PageDown, "prev"),
             (Key::Previous, "prev"),
-            (Key::Char('a'), "feed-next"),
-            (Key::Char('A'), "feed-prev"),
+            (Key::Char('a'), feed),
             (Key::Char('i'), "info"),
             (Key::Char('r'), "record"),
             (Key::Backspace, "last"),
@@ -226,7 +229,7 @@ impl Screen {
         on.among.renew(&app.store);
         let several = on.among.len() > 1;
         let item = on.item.clone();
-        let paused = app.player.flag("pause");
+        let paused = app.player.is_paused();
         let recordable = live && !item.key.key.is_empty();
         let began = app
             .recording_of(&item.key)
@@ -261,7 +264,7 @@ impl Screen {
             false => (icons::PAUSE, "Pause (Space)"),
         };
         if button(ui, &mut row, icon, tip) {
-            app.player.set("pause", !paused);
+            app.play_or_pause();
         }
         if several {
             let tip = if live {
@@ -575,6 +578,7 @@ impl Screen {
             self.shown = None;
         }
         let Some(on) = &mut app.player.on else { return };
+        let request = on.request;
         let among = self.favorites.as_mut().unwrap_or(&mut on.among);
         among.renew(&app.store);
         let among = among.clone();
@@ -587,16 +591,14 @@ impl Screen {
             return;
         }
         let id = ui.id(("channels", self.favorites.is_some()));
-        let here = *self.shown.get_or_insert_with(|| {
-            let here = among.find(&app.store, listed).unwrap_or(usize::MAX);
-            let first = if here == usize::MAX {
-                0
-            } else {
-                here.saturating_sub(3)
-            };
+        let here = match self.shown.filter(|s| s.0 == request) {
+            Some((_, here)) => here,
+            None => among.find(&app.store, listed).unwrap_or(usize::MAX),
+        };
+        if self.shown.replace((request, here)).is_none() {
+            let first = here.checked_add(1).map_or(0, |i| i.saturating_sub(4));
             ui.set_offset(id, first as f32 * ROW);
-            here
-        });
+        }
         let mut chosen = None;
         ui.scroll(id, r, among.len() as f32 * ROW, |ui, view| {
             let first = ((r.y - view.y) / ROW).max(1.0) as usize - 1;
@@ -614,7 +616,6 @@ impl Screen {
             }
         });
         if let Some(item) = chosen.and_then(|i| among.item(&app.store, i)) {
-            (self.shown, self.of) = (chosen, 0);
             app.play_other(item, among);
         }
     }
@@ -650,10 +651,10 @@ impl Screen {
                     choices.push((id, label));
                 }
                 for (id, label) in choices {
-                    let on = self.tracks[n] == id;
+                    let on = app.player.tracks.get(n) == Some(&id);
                     if pick(ui, ui.id((property, &id)), c.take(ROW), &label, on) {
                         app.player.set(property, id.clone());
-                        self.tracks[n] = id;
+                        app.player.tracks[n] = id;
                         ui.again();
                     }
                 }
@@ -759,7 +760,7 @@ fn louder(app: &mut App, by: f64) {
 fn seek_to(app: &mut App, to: f64) {
     app.player.send(serde_json::json!(["seek", to, "absolute"]));
     if let Some(on) = &mut app.player.on {
-        on.time = Some(to);
+        (on.time, on.over) = (Some(to), on.over && !on.loaded);
     }
 }
 
@@ -770,6 +771,7 @@ fn seek_by(app: &mut App, by: i64) {
     }
     if let Some(on) = &mut app.player.on {
         on.time = on.time.map(|t| (t + by as f64).max(0.0));
+        on.over &= !on.loaded;
     }
     app.player.send(serde_json::json!(["seek", by, "relative"]));
 }
@@ -781,11 +783,7 @@ impl Page for Screen {
             return app.back();
         };
         let window = ui.window();
-        let (loaded, over, of) = (on.loaded, on.over, on.request);
-        if self.of != of {
-            // Another stream: its own tracks, and where it is in the list.
-            (self.of, self.tracks) = (of, ["auto".into(), "auto".into()]);
-        }
+        let (loaded, over) = (on.loaded, on.over);
         if self.run != app.player.run {
             // Another mpv, which doesn't know how the picture should be.
             (self.run, self.inset) = (app.player.run, 0.0);
@@ -797,7 +795,7 @@ impl Page for Screen {
             self.since = ui.now;
         }
         self.keys(app, ui);
-        let paused = app.player.flag("pause");
+        let paused = app.player.is_paused();
         let width = if self.menu { MENU.min(window.w) } else { 0.0 };
         let inset = if window.w >= 760.0 { width } else { 0.0 };
         if inset / window.w != self.inset {

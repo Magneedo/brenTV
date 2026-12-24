@@ -33,7 +33,7 @@ swash = "0.2"
 smithay-clipboard = "=0.7.2" # the version that shares winit's Wayland crates
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"] }
 wayland-client = { version = "0.31", default-features = false }
-wayland-protocols = { version = "0.32", default-features = false, features = ["client"] }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 
 [profile.release]

@@ -154,7 +154,7 @@ fn digits(text: &str) -> String {
 
 fn ask_number(app: &mut App, action: &str, then: impl FnOnce(&mut App, String) + Send + 'static) {
     let dialog = Dialog::new("Enter sync number")
-        .field("", "39-digit number", dialog::Look::Secret)
+        .field("", "39-digit number", dialog::Look::Code)
         .buttons(&["Cancel", action])
         .check(|a| {
             let fits = digits(&a.texts[0]).len() == DIGITS;
@@ -246,19 +246,36 @@ fn export(app: &mut App) {
         );
     }
     let name = format!("brentv-{}.brensync", now());
-    app.save_file("Save encrypted sync file", name, bytes, move |app, saved| {
-        if !saved {
-            return tell(app, FAILED);
+    app.save_file(
+        "Save encrypted sync file",
+        name,
+        bytes,
+        move |app, saved| {
+            if !saved {
+                return tell(app, FAILED);
+            }
+            tell(app, format!("Saved an encrypted file with {count} items."));
+            show_number(app, code);
+        },
+    );
+}
+
+/// Until the person says that it is kept.
+fn show_number(app: &mut App, code: String) {
+    let dialog = Dialog::new("Save your sync number")
+        .text("This number unlocks the file you just saved. Keep it separate from the file. Anyone with both can read your activity.")
+        .part(Part::Code(grouped(&code)))
+        .text("It only appears here. If you lose it, export a new file.")
+        .buttons(&["Copy", "Done"]);
+    app.ask(dialog.then(move |app, answer| {
+        if answer.button == Some(0) {
+            app.outside(Outside::Copy(code.clone()));
+            app.say("Copied");
         }
-        tell(app, format!("Saved an encrypted file with {count} items."));
-        app.ask(
-            Dialog::new("Save your sync number")
-                .text("This number unlocks the file you just saved. Keep it separate from the file. Anyone with both can read your activity.")
-                .part(Part::Code(grouped(&code)))
-                .text("It only appears here. If you lose it, export a new file.")
-                .buttons(&["Done"]),
-        );
-    });
+        if answer.button != Some(1) {
+            show_number(app, code);
+        }
+    }));
 }
 
 fn import(app: &mut App) {
@@ -354,7 +371,7 @@ impl Sharing {
         let look = FieldLook {
             label: "Server address",
             hint: "https://example.com/tv-sync/",
-            address: true,
+            keys: Keys::Address,
             ..Default::default()
         };
         if ui
@@ -405,12 +422,15 @@ impl Sharing {
             self.shown = !self.shown;
             ui.again();
         }
-        let number = if self.shown {
-            grouped(&sync.code)
+        let title = if self.shown {
+            "Sync number"
         } else {
-            "Sync number hidden".into()
+            "Sync number hidden"
         };
-        ui.label(line, &number, Style::new(14.0), TEXT);
+        ui.label(line, title, Style::new(14.0), TEXT);
+        if self.shown {
+            c.text(ui, &grouped(&sync.code), 16.0, TEXT);
+        }
         c.y += 8.0;
         match &sync.error {
             Some(e) => c.text(ui, e, 14.0, URGENT),

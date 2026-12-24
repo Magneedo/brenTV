@@ -53,7 +53,7 @@ fn look(folder: &Path, any: bool) -> Result<Vec<Found>, ()> {
         };
         let end = name.rsplit_once('.').map(|n| n.1.to_ascii_lowercase());
         let plays = kind.is_file() && (any || end.is_some_and(|e| ENDS.contains(&&e[..])));
-        if !name.starts_with('.') && (kind.is_dir() || plays) {
+        if (any || !name.starts_with('.')) && (kind.is_dir() || plays) {
             let name = name.replace(['\r', '\n', '\t'], " ");
             all.push(Found {
                 path,
@@ -62,7 +62,8 @@ fn look(folder: &Path, any: bool) -> Result<Vec<Found>, ()> {
             });
         }
     }
-    all.sort_by_cached_key(|f| (!f.folder, f.name.to_lowercase(), f.name.clone()));
+    let hidden = |f: &Found| f.name.starts_with('.');
+    all.sort_by_cached_key(|f| (hidden(f), !f.folder, f.name.to_lowercase(), f.name.clone()));
     Ok(all)
 }
 
@@ -162,6 +163,13 @@ impl Page for Files {
             self.stale = true;
             ui.again();
         }
+        if self.pick.is_some() {
+            let width = ui.button_width(None, "Cancel");
+            let place = top.cut_right(width).center(width, 36.0);
+            if ui.button(place, Kind::Plain, None, "Cancel") {
+                app.back();
+            }
+        }
         if at_root {
             top.cut_left(16.0);
         } else {
@@ -206,9 +214,8 @@ impl Page for Files {
         }
         if !ui.typing() {
             let back = ui.pressed(Key::Escape) || ui.pressed(Key::Backspace);
-            up |= back && !at_root;
+            up |= back && !at_root && self.pick.is_none();
             if self.pick.is_some() {
-                up = false;
                 if back {
                     app.back();
                 }

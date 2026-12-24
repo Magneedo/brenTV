@@ -53,7 +53,8 @@ struct track {
     AVFilterGraph *graph;
     AVFilterContext *from, *to;
     /// Of the frames the filters are set up for.
-    int format, width, height, rate, channels;
+    int format, width, height, rate;
+    AVChannelLayout speakers;
     /// Microseconds: the last packet, and where the next should be.
     int64_t at, next;
     /// The next frame that must stand for itself, in microseconds.
@@ -90,6 +91,7 @@ void tv_close(struct movie *m)
         avcodec_free_context(&m->tracks[i].enc);
         av_bsf_free(&m->tracks[i].bare);
         avfilter_graph_free(&m->tracks[i].graph);
+        av_channel_layout_uninit(&m->tracks[i].speakers);
     }
     av_freep(&m->tracks);
     AVIOContext *own = m->source.from && m->in ? m->in->pb : NULL;
@@ -305,8 +307,8 @@ static int set_filters(struct movie *m, struct track *t, const AVFrame *f)
         like->sample_aspect_ratio = f->sample_aspect_ratio;
         like->color_space = f->colorspace;
         like->color_range = f->color_range;
-        snprintf(text, sizeof text, "%sscale=%d:%d,format=yuv420p", m->how == LIVE ? "yadif=0:-1:1," : "",
-                 t->enc->width, t->enc->height);
+        snprintf(text, sizeof text, "%sscale=%d:%d:out_range=limited,format=yuv420p",
+                 m->how == LIVE ? "yadif=0:-1:1," : "", t->enc->width, t->enc->height);
     } else {
         like->sample_rate = f->sample_rate;
         if ((e = av_channel_layout_copy(&like->ch_layout, &f->ch_layout)) < 0) goto over;
@@ -329,7 +331,7 @@ static int set_filters(struct movie *m, struct track *t, const AVFrame *f)
     t->width = f->width;
     t->height = f->height;
     t->rate = f->sample_rate;
-    t->channels = f->ch_layout.nb_channels;
+    e = av_channel_layout_copy(&t->speakers, &f->ch_layout);
 over:
     if (like) av_channel_layout_uninit(&like->ch_layout);
     av_free(like);
@@ -343,9 +345,12 @@ static int filter(struct movie *m, struct track *t, AVFrame *f)
     int e = 0;
     if (f) {
         bool same = t->graph && t->format == f->format && t->width == f->width && t->height == f->height
-            && t->rate == f->sample_rate && t->channels == f->ch_layout.nb_channels;
+            && t->rate == f->sample_rate && !av_channel_layout_compare(&t->speakers, &f->ch_layout);
         if (!same) {
-            if (t->graph && (e = filter(m, t, NULL)) < 0) return e;
+            // What is left of the sound is less than a frame: sent alone, the
+            // encoder would take nothing more after it.
+            bool video = t->enc->codec_type == AVMEDIA_TYPE_VIDEO;
+            if (video && t->graph && (e = filter(m, t, NULL)) < 0) return e;
             if ((e = set_filters(m, t, f)) < 0) return e;
         }
     } else if (!t->graph) {
@@ -565,7 +570,16 @@ static int open_coders(struct movie *m, struct track *t)
     av_dict_free(&more);
     if (e < 0) return e;
     t->out->time_base = enc->time_base;
-    return avcodec_parameters_from_context(t->out->codecpar, enc);
+    AVCodecParameters *to = t->out->codecpar;
+    if ((e = avcodec_parameters_from_context(to, enc)) < 0) return e;
+    // Which way is up.
+    const enum AVPacketSideDataType matrix = AV_PKT_DATA_DISPLAYMATRIX;
+    const AVPacketSideData *turn = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, matrix);
+    if (!turn) return 0;
+    AVPacketSideData *made = av_packet_side_data_new(&to->coded_side_data, &to->nb_coded_side_data, matrix, turn->size, 0);
+    if (!made) return AVERROR(ENOMEM);
+    memcpy(made->data, turn->data, turn->size);
+    return 0;
 }
 
 static int add(struct movie *m, AVStream *in, bool stays)
@@ -703,5 +717,8 @@ bool tv_convert(struct movie *m, enum how how, const char *to, double start, int
     for (int i = 0; !stop && e >= 0 && i < m->count; i++)
         if (m->tracks[i].dec && m->tracks[i].enc->codec_type != AVMEDIA_TYPE_SUBTITLE)
             e = decode(m, &m->tracks[i], NULL);
-    return !stop && !full && e >= 0 && av_write_trailer(m->out) >= 0;
+    bool good = !stop && !full && e >= 0;
+    // Only this has the HLS part close what it still writes.
+    if (good || how < FILE_MP4) good = av_write_trailer(m->out) >= 0 && good;
+    return good;
 }

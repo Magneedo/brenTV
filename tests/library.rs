@@ -126,7 +126,7 @@ impl Library {
     }
 
     fn fetch(&self) -> Refresh {
-        let has = [0, 1, 2].map(|k| self.0.has(self.2, k));
+        let has = self.0.lists(self.2);
         refresh(self.0.source(self.2).unwrap().clone(), has, &self.1)
     }
 
@@ -590,13 +590,11 @@ fn everything_of_1_0_is_taken_over() {
     std::fs::create_dir(&folder).unwrap();
     let old = gzip::unpack(include_bytes!("1.0.0.sqlite.gz"), 1 << 20).unwrap();
     std::fs::write(folder.join("db_rust.sqlite"), &old).unwrap();
-    let month = std::time::Duration::from_secs(31 * 24 * 3600);
-    let age = |path: &std::path::Path| {
-        let file = std::fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(std::time::SystemTime::now() - month)
-            .unwrap();
-    };
-    age(&folder.join("db_rust.sqlite"));
+    let path = folder.join("db_rust.sqlite");
+    let year = std::time::Duration::from_secs(365 * 24 * 3600);
+    let long_ago = std::time::SystemTime::now() - year;
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(long_ago).unwrap();
     let mut store = Store::open(&folder);
     assert_eq!(store.broken, None);
     let names = |store: &Store, view| -> Vec<String> {
@@ -738,17 +736,14 @@ fn everything_of_1_0_is_taken_over() {
         ("0123456789abcdef", 1_790_000_000)
     );
 
-    // The old library stays as it was for a month, and is not looked at again.
-    let path = folder.join("db_rust.sqlite");
-    assert_eq!(std::fs::read(&path).unwrap(), old);
+    // The old library is not looked at again, and stays as it was for good.
     store.state.settings.scale = 90;
     store.touch();
     store.save();
     jobs::begin();
     jobs::finish();
     assert_eq!(Store::open(&folder).state.settings.scale, 90);
-    assert!(path.exists());
-    age(&path);
-    assert_eq!(Store::open(&folder).state.settings.scale, 90);
-    assert!(!path.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    let modified = path.metadata().unwrap().modified().unwrap();
+    assert_eq!(modified, long_ago);
 }

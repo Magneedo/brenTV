@@ -1,8 +1,8 @@
 # Architecture
 
 One Rust crate. On Linux it is the whole program; on iOS it is a static library
-that a Swift shell puts on the screen. There is no database, web view, async
-runtime or widget framework.
+that a Swift shell puts on the screen. There is no web view, async runtime or
+widget framework.
 
 ```
 main.rs ─ surface, video, speak      Linux: window, embedded mpv, screen readers
@@ -13,7 +13,8 @@ ui/       the toolkit: widgets, text, painting
    │
 store     the library and every question the pages ask it
 catalog   the providers' lists        state    everything else that is kept
-refresh   makes catalogs              old      takes over what 1.0 had
+refresh   makes catalogs              save     keeps the state in SQLite
+                                      old      takes over what 1.0 had
 guide, hls, alike, media, relay, convert, sync
 net       curl (Linux) or URLSession (iOS)
 jobs      background threads, and their results for the interface
@@ -26,8 +27,9 @@ there needs a lock. Work that waits for the network or a disk runs in `jobs`
 and comes back as a closure that the interface runs between frames. State is
 written by a thread of its own.
 
-Nothing runs while nothing happens: there is no timer unless something on the
-screen has a next moment, such as the end of a program in the guide.
+Nothing runs while nothing happens: there is no timer unless something has a
+next moment, such as the end of a program on the screen, a recording that is
+scheduled or a download that waits.
 
 ## Library
 
@@ -37,26 +39,34 @@ Application Support on iOS.
 - **`<source>-live`, `-movies`, `-series`**: a provider's lists, one file per
   kind. A file holds plain columns (`catalog.rs`): numbers, where names end, all
   names in one run, and only the columns the provider fills. It is mapped into
-  memory, so opening a library of any size takes a tenth of a millisecond.
-  Searching looks through the run of names. Addresses of an Xtream account are
+  memory, so opening one of any size takes a tenth of a millisecond. A checksum
+  tells whether it is whole. Searching looks through the run of names. Addresses of an Xtream account are
   put together when they are needed and are not in the file.
-- **`state.json`**: sources, favorites, history, positions, settings,
-  recordings, downloads and hidden entries. It is small and is replaced as a
-  whole, so there is always the old or the new one.
+- **`state.sqlite`**: sources, favorites, history, positions, settings,
+  recordings, downloads and hidden entries. An entry a person did something with
+  is a row (`save.rs`), so a new position writes that row and no more. A change
+  is on the disk before anything else counts on it.
+- **`state.backup`**: a copy of it, checked and made once a day.
 - **`<source>-episodes/`**: one file for each series that was opened.
 
 What a person did with an entry is kept by the provider's own identity for it
 (`live number`, or address and name in a playlist), never by its name alone or
 its place, so it survives every refresh.
 
-If `state.json` can't be read, the program says so and writes nothing.
+Lists can be fetched again, and what a person did can't, which is why they are
+kept in different ways. [STORAGE.md](STORAGE.md) compares both ways, and has the
+measurements.
+
+A damaged list is removed and fetched again. A damaged `state.sqlite` is put
+aside, and the copy takes its place. If it can't be opened for another reason,
+or is from a newer version, the program says so and writes nothing.
 
 ### Refresh
 
-`refresh.rs` fetches the lists of a source side by side, at most four at a time.
-A list whose bytes are the same as last time is done there. Otherwise it is cut
-into pieces that all cores read at once, straight into new columns, and the new
-file takes the place of the old one.
+`refresh.rs` fetches the lists of a source side by side, at most four at a time
+besides the short ones of categories. A list whose bytes are the same as last
+time is done there. Otherwise it is cut into pieces that all cores read at once,
+straight into new columns, and the new file takes the place of the old one.
 
 A kind that fails, or comes back empty, keeps its old list. When few categories
 are chosen, only those are asked for.
@@ -65,13 +75,12 @@ are chosen, only those are asked for.
 
 `alike.rs` takes quality and backup words out of a channel's name; numbers, `+1`
 and country prefixes stay. Channels that are alike then are feeds of each other,
-across sources. What a person links, unlinks or prefers goes first.
+across sources. Links that brenTV 1.0 stored go first.
 
 ### Earlier versions
 
-When there is a `db_rust.sqlite` and no `state.json`, `old.rs` reads the library
-of brenTV 1.0 with the system's SQLite. It doesn't change the database, and
-removes it after a month in which 1.0 wasn't used.
+When there is a `db_rust.sqlite` and no `state.sqlite`, `old.rs` reads the
+library of brenTV 1.0. It neither changes nor ever removes that database.
 
 ## Interface
 
@@ -82,7 +91,7 @@ processor, into memory that is shared with the compositor. Large areas are
 painted by several cores. On iOS the picture goes to the layer as it is.
 
 Letters are shaped with swash and drawn once into small masks. On iOS CoreText
-does both.
+draws them.
 
 The embedded player is a surface of its own below the window's. mpv paints
 there, and the compositor puts the two together.
@@ -96,7 +105,8 @@ for retries, feeds, positions and channel keys.
 On iOS, Apple's player shows everything. `relay.rs` looks at a live stream
 first. If Apple's player can't show it, it goes through the converter
 (`ios/convert.c`, with FFmpeg's libraries): picture and sound that Apple knows
-only get another container, the rest is encoded again by the phone's hardware.
+only get another container, other pictures are encoded again by the phone's
+encoder and other sound by FFmpeg's.
 The result is HLS from a server inside the app, behind an address nobody can
 guess. Films work the same way, and can be watched while they convert.
 

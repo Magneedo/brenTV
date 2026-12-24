@@ -23,8 +23,8 @@ min=-miphoneos-version-min=15.0
 demuxers=matroska,mov,mpegts,mpegps,mpegvideo,avi,asf,flv,live_flv,ogg,rm
 # How streams inside MPEG-TS, MPEG-PS and AVI are recognised.
 probes=aac,ac3,eac3,dts,h264,hevc,loas,m4v,mp3,truehd
-video=h264,hevc,mpeg1video,mpeg2video,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,vp6,vp6f,vp8,vp9,theora,flv,h263,mjpeg,rv10,rv20,rv30,rv40,svq1,svq3,cinepak,indeo3,indeo4,indeo5,msvideo1,dvvideo
-audio=aac,aac_latm,mp2,mp3,ac3,eac3,dca,truehd,mlp,flac,alac,vorbis,opus,wmav1,wmav2,wmapro,cook,atrac3,sipr,ra_144,ra_288,qdm2,nellymoser,speex,amrnb,amrwb,adpcm_ima_qt,adpcm_ima_wav,adpcm_ms,adpcm_swf,pcm_alaw,pcm_mulaw,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_bluray,pcm_dvd
+video=h264,hevc,mpeg1video,mpeg2video,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,vp6,vp6f,vp8,vp9,theora,flv,h263,mjpeg,rv10,rv20,rv30,rv40,svq1,svq3,cinepak,indeo3,indeo4,indeo5,msvideo1,dvvideo,ffv1,huffyuv,ffvhuff,utvideo,prores,mss2,zmbv
+audio=aac,aac_latm,mp1,mp1float,mp2,mp3,ac3,eac3,dca,truehd,mlp,flac,alac,vorbis,opus,wmav1,wmav2,wmapro,wmavoice,wmalossless,cook,atrac3,sipr,ra_144,ra_288,qdm2,nellymoser,speex,amrnb,amrwb,adpcm_ima_qt,adpcm_ima_wav,adpcm_ms,adpcm_swf,pcm_alaw,pcm_mulaw,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_bluray,pcm_dvd,dvaudio
 text=subrip,srt,ass,ssa,webvtt,movtext
 parsers=h264,hevc,mpegvideo,mpeg4video,vc1,vp8,vp9,h263,mjpeg,rv34,aac,aac_latm,mpegaudio,ac3,dca,mlp,flac,vorbis,opus,cook
 ./configure --prefix="$out" --enable-cross-compile --target-os=darwin --arch=arm64 \

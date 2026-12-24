@@ -36,8 +36,10 @@ pub struct Phone {
 }
 
 const NO_CHANNEL: &str =
-    "This channel could not be prepared for Apple’s player. It may be offline; try another feed.";
+    "This channel could not be prepared for Apple’s player. It may be offline.";
 const NO_FILM: &str = "This video could not be prepared for Apple’s player. Try Download instead.";
+const NO_PLAYER: &str =
+    "Apple’s player could not open this video. The format may not be supported.";
 const HEADERS: &str = "Apple’s player cannot play sources that require these custom headers.";
 
 impl App {
@@ -206,14 +208,19 @@ impl App {
         let Some(on) = self.player.on.as_mut().filter(|on| !on.item.is_live()) else {
             return;
         };
-        on.time = Some(at);
+        // After its end it goes on when somebody moves back.
+        (on.time, on.over) = (Some(at), false);
         if (at - on.saved).abs() >= 10.0 {
             self.keep_position();
+            // The app may be ended without a word.
+            self.store.save();
         }
     }
 
     pub fn played_all(&mut self) {
-        if self.player.on.as_ref().is_some_and(|on| !on.item.is_live()) {
+        let ready = self.phone.ready.as_ref();
+        let cut = ready.is_some_and(|r| r.cut.load(Relaxed));
+        if !cut && self.player.on.as_ref().is_some_and(|on| !on.item.is_live()) {
             self.play_ended();
         }
     }
@@ -227,6 +234,8 @@ impl App {
         self.over();
         if let Some((item, among)) = self.phone.next.take() {
             self.play(item, among);
+        } else if failed {
+            self.say(NO_PLAYER);
         }
     }
 

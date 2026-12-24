@@ -31,8 +31,6 @@ pub struct Refresh {
     /// New lists, still under other names.
     pub files: [Option<PathBuf>; 3],
     pub categories: [Option<Counted>; 3],
-    /// Tell the lists of now from later ones.
-    pub marks: [u64; 3],
     /// The guide a playlist names.
     pub guide: String,
 }
@@ -46,8 +44,10 @@ impl Refresh {
     }
 }
 
-/// `has` tells which kinds have entries now.
-pub fn refresh(source: Source, has: [bool; 3], folder: &Path) -> Refresh {
+/// The marks of the lists the catalog has.
+pub type Marks = [Option<u64>; 3];
+
+pub fn refresh(source: Source, has: Marks, folder: &Path) -> Refresh {
     let started = Instant::now();
     let secrets = source.secrets().map(String::from);
     let secrets = [&secrets[0][..], &secrets[1]];
@@ -55,7 +55,6 @@ pub fn refresh(source: Source, has: [bool; 3], folder: &Path) -> Refresh {
         stats: Stats::default(),
         files: Default::default(),
         categories: Default::default(),
-        marks: source.marks,
         guide: String::new(),
         source,
     };
@@ -87,16 +86,14 @@ pub fn refresh(source: Source, has: [bool; 3], folder: &Path) -> Refresh {
                     *stats = old.unwrap_or_default();
                     return None;
                 };
-                let made = finish(list, has[kind], stats, folder, source.id);
                 Some((
                     kind,
-                    made.map(|(file, categories)| (mark, file, categories)),
+                    finish(list, mark, has[kind], stats, folder, source.id),
                 ))
             });
             for (kind, made) in made.into_iter().flatten() {
                 match made {
-                    Ok((mark, file, categories)) => {
-                        new.marks[kind] = mark;
+                    Ok((file, categories)) => {
                         new.files[kind] = Some(file);
                         new.categories[kind] = Some(categories);
                     }
@@ -119,12 +116,12 @@ pub fn refresh(source: Source, has: [bool; 3], folder: &Path) -> Refresh {
 type New = (u64, Option<List>);
 
 /// Tells whether the list of a kind is the one the catalog has.
-fn is_same(source: &Source, kind: usize, has: bool, mark: u64) -> bool {
+fn is_same(source: &Source, kind: usize, has: Marks, mark: u64) -> bool {
     let good = source
         .stats
         .as_ref()
         .is_some_and(|s| s.kinds[kind].error.is_none());
-    has && good && source.marks[kind] == mark
+    good && has[kind] == Some(mark)
 }
 
 /// To be counted up when this file makes something else of the same bytes.
@@ -252,7 +249,8 @@ impl std::hash::BuildHasher for Same {
 
 fn finish(
     list: List,
-    has: bool,
+    mark: u64,
+    has: Option<u64>,
     stats: &mut KindStats,
     folder: &Path,
     source: u32,
@@ -270,7 +268,7 @@ fn finish(
     if let Some(e) = list.error {
         return Err(e);
     }
-    if list.place == 0 && !list.unwanted && has {
+    if list.place == 0 && !list.unwanted && has.is_some() {
         bail!("Provider returned an empty list");
     }
     if list.place > 0 && list.builder.is_empty() && list.excluded == 0 {
@@ -281,7 +279,7 @@ fn finish(
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let file = folder.join(format!("{source}-{n}.new"));
-    list.builder.write(&file)?;
+    list.builder.write(&file, mark)?;
     let count = |c: &Found| c.allowed.then_some(c.count);
     Ok((
         file,
@@ -359,7 +357,7 @@ pub fn fetch_categories(source: &Source) -> Result<[Option<Counted>; 3]> {
 /// Requests to a provider at the same time.
 const AT_ONCE: usize = 4;
 
-fn xtream(source: &Source, has: [bool; 3]) -> Result<Vec<Option<Result<New>>>> {
+fn xtream(source: &Source, has: Marks) -> Result<Vec<Option<Result<New>>>> {
     if source.username.is_empty() || source.password.is_empty() {
         bail!("Missing username or password");
     }
@@ -401,7 +399,7 @@ fn xtream(source: &Source, has: [bool; 3]) -> Result<Vec<Option<Result<New>>>> {
             let bodies: Vec<&[u8]> = bodies.iter().map(|b| &b[..]).collect();
             let all = [&[&list[..]], &bodies[..]].concat();
             let mark = mark(&all, std::slice::from_ref(rule), &[]);
-            if is_same(source, kind, has[kind], mark) {
+            if is_same(source, kind, has, mark) {
                 return Ok((mark, None));
             }
             Ok((mark, Some(streams(kind, rule, &categories, &bodies)?)))
@@ -887,11 +885,7 @@ impl<'a> Lines<'a> {
     }
 }
 
-fn playlist(
-    source: &Source,
-    has: [bool; 3],
-    guide: &mut String,
-) -> Result<Vec<Option<Result<New>>>> {
+fn playlist(source: &Source, has: Marks, guide: &mut String) -> Result<Vec<Option<Result<New>>>> {
     let body = match source.kind {
         SourceKind::File => {
             std::fs::read(&source.url).map_err(|e| anyhow!("Failed to open the playlist: {e}"))?
@@ -899,7 +893,7 @@ fn playlist(
         _ => net::fetch(&request(source, &source.url))?.1,
     };
     let mark = mark(&[&body], &source.rules, &source.imports);
-    if (0..3).all(|k| !source.imports[k] || is_same(source, k, has[k], mark)) {
+    if (0..3).all(|k| !source.imports[k] || is_same(source, k, has, mark)) {
         return Ok(source
             .imports
             .map(|on| on.then_some(Ok((mark, None))))

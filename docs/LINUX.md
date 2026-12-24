@@ -1,18 +1,28 @@
 # Linux
 
-brenTV needs a Wayland desktop, glibc 2.39 or later, libcurl and fontconfig. It
-finds the rest when it is there:
+brenTV needs glibc 2.36 or later, as in Debian 12; before 2.39 a line about a
+"weak version" at the start means nothing. It also needs:
+
+| For | Needs |
+| --- | --- |
+| The window and keyboard | a Wayland desktop, libwayland-client and libxkbcommon |
+| All text | fontconfig and a font |
+| The library | SQLite 3.27 or later |
+| The network | libcurl |
+
+It finds the rest when it is there:
 
 | For | Needs |
 | --- | --- |
 | Playback in its own window | `mpv` |
-| Playback inside brenTV | libmpv, EGL and libwayland-egl, which come with mpv |
+| Playback inside brenTV | libmpv (in `mpv` on Arch, `libmpv2` on Debian, `mpv-libs` on Fedora), EGL and libwayland-egl |
 | Recordings | `ffmpeg` |
-| Taking over the library of brenTV 1.0 | SQLite |
+| Guides that are packed (`.xml.gz`) | zlib |
 | Links and folders | `xdg-open` |
 
-On Artix or Arch: `pacman -S mpv ffmpeg curl fontconfig`. brenTV starts no
-system service, and its schedules only run while it is open.
+On Artix or Arch: `pacman -S mpv ffmpeg curl sqlite fontconfig`. The installer
+does not check for any of this. brenTV starts no system service, and its
+schedules only run while it is open.
 
 ## Install
 
@@ -28,7 +38,7 @@ of it and leaves your library.
 
 An update can be installed while brenTV runs; start it again afterwards. The
 first start takes over what brenTV 1.0 had. The old library stays beside the new
-one for a month, so installing 1.0 again brings you back to it.
+one, unchanged, so installing 1.0 again brings you back to it.
 
 ## Keys
 
@@ -38,7 +48,7 @@ and search.
 | In lists | |
 | --- | --- |
 | `/` | Search |
-| `1`–`8` | Pages, as in the bar |
+| `1`–`7` | Pages, as in the bar |
 | Arrows, Home, End, Enter | Move and open |
 | `F`, or hold Enter | Star |
 | Ctrl+↑ / Ctrl+↓ | Move a favorite earlier or later |
@@ -117,9 +127,13 @@ mpv takes the place of brenTV while it plays with this rule, which
 - **No picture, or a slow one:** try *Hardware decoding* → `no`. If mpv picks a
   wrong output, add `--gpu-context=wayland` to the extra arguments.
 - **mpv doesn't start:** check `mpv --version` and the extra arguments.
-- **The library can't be read:** brenTV says so and changes nothing. The files
-  are in `~/.local/share/xyz.brendynmarroquin.brentv`; `state.json` is plain
-  text and holds your logins.
+- **The library is damaged:** brenTV goes back to its copy of the day before and
+  says so. The damaged file stays beside it as `state.damaged-<time>`. Lists are
+  fetched again. If the library can't be opened for another reason, brenTV says
+  so and changes nothing.
+
+The files are in `~/.local/share/xyz.brendynmarroquin.brentv`, which only you can
+read. `state.sqlite` and its copy `state.backup` hold your logins as plain text.
 
 ## Build
 
@@ -130,5 +144,6 @@ cargo test --locked
 scripts/package-linux.sh
 ```
 
-Rust's version is in `rust-toolchain.toml`. Packaging also needs Python and xz.
+Rust's version is in `rust-toolchain.toml`; it links with a C compiler.
+Packaging also needs Python and xz.
 The tests need libcurl, SQLite, zlib, fontconfig, a font and mpv, and no network.

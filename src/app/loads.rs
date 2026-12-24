@@ -38,6 +38,8 @@ pub struct Loads {
     unsaved: u32,
     /// The list is open.
     pub shown: bool,
+    /// The program ends: nothing starts any more.
+    over: bool,
 }
 
 impl Loads {
@@ -215,7 +217,7 @@ impl App {
             .filter(queued)
             .cloned()
             .collect();
-        if all.is_empty() {
+        if all.is_empty() || self.loads.over {
             return self.cancel("downloads");
         }
         for job in all {
@@ -512,7 +514,7 @@ impl App {
 
     /// Stops all transfers before the program ends; they go on next time.
     pub fn finish_downloads(&mut self) {
-        self.cancel("downloads");
+        self.loads.over = true;
         for load in &mut self.loads.running {
             load.progress.stop.store(true, Relaxed);
         }

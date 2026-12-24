@@ -43,18 +43,20 @@ private var awake = (0, UIBackgroundTaskIdentifier.invalid)
 @_cdecl("ios_stay_awake")
 func stayAwake(_ on: Bool) {
   awake.0 += on ? 1 : -1
-  if awake.0 > 0, awake.1 == .invalid {
-    awake.1 = UIApplication.shared.beginBackgroundTask {
-      br_expired()
-      // What ends now has a moment to write that down.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: rest)
-    }
-  } else if awake.0 == 0 {
+  if awake.0 == 0 { rest() } else { askForTime() }
+}
+
+/// Also when the app comes back, for what the last time was not enough for.
+func askForTime() {
+  guard awake.0 > 0, awake.1 == .invalid else { return }
+  awake.1 = UIApplication.shared.beginBackgroundTask {
+    br_expired()
     rest()
   }
 }
 
 private func rest() {
+  guard awake.1 != .invalid else { return }
   UIApplication.shared.endBackgroundTask(awake.1)
   awake.1 = .invalid
 }
@@ -150,13 +152,17 @@ func drawGlyph(_ glyph: UnsafePointer<br_glyph>, _ mask: UnsafeMutablePointer<br
   guard width < 4096, height < 4096 else { return nil }
   let colored = CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs)
   let row = colored ? width * 4 : width
-  guard let bytes = calloc(row, height)?.assumingMemoryBound(to: UInt8.self),
+  guard let bytes = calloc(row, height)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+  guard
     let context = CGContext(
       data: bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: row,
       space: colored ? CGColorSpace(name: CGColorSpace.sRGB)! : CGColorSpaceCreateDeviceGray(),
       bitmapInfo: colored
         ? CGImageAlphaInfo.premultipliedLast.rawValue : CGImageAlphaInfo.none.rawValue)
-  else { return nil }
+  else {
+    free(bytes)
+    return nil
+  }
   context.setAllowsFontSubpixelPositioning(true)
   context.setShouldSubpixelPositionFonts(true)
   context.setAllowsFontSubpixelQuantization(false)

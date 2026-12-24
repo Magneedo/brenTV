@@ -1,6 +1,8 @@
 //! Everything brenTV remembers besides the providers' lists: sources,
-//! favorites, history, settings, recordings and downloads. It is small and
-//! stands in one file, which is replaced as a whole.
+//! favorites, history, settings, recordings and downloads. All of it is in
+//! memory; [`crate::save`] keeps it on the disk.
+
+use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +12,9 @@ pub struct State {
     pub sources: Vec<Source>,
     /// The number the next source gets. Numbers are never used again.
     pub next: u32,
-    pub marks: Vec<Mark>,
+    /// Saved one by one, not with the rest.
+    #[serde(skip)]
+    pub marks: Marks,
     /// The same for categories, by their names.
     pub groups: Vec<Mark>,
     pub overrides: Vec<Override>,
@@ -59,8 +63,6 @@ pub struct Source {
     /// Seconds since 1970.
     pub updated: i64,
     pub stats: Option<Stats>,
-    /// Tell the lists the catalog has from newer ones.
-    pub marks: [u64; 3],
 }
 
 /// Which categories of a kind to import.
@@ -265,6 +267,60 @@ impl Mark {
     }
 }
 
+/// Marks which know what is not saved yet: there is no other way to change
+/// one than [`Marks::edit`].
+#[derive(Default)]
+pub struct Marks {
+    all: Vec<Mark>,
+    changed: Vec<usize>,
+}
+
+impl Deref for Marks {
+    type Target = [Mark];
+    fn deref(&self) -> &[Mark] {
+        &self.all
+    }
+}
+
+impl Marks {
+    pub fn push(&mut self, mark: Mark) {
+        self.changed.push(self.all.len());
+        self.all.push(mark);
+    }
+
+    pub fn edit(&mut self, i: usize) -> &mut Mark {
+        self.changed.push(i);
+        &mut self.all[i]
+    }
+
+    /// Forgets those of a source. The places of the others change, so what
+    /// was changed before has to be saved.
+    pub fn remove(&mut self, source: u32) {
+        self.all.retain(|m| m.key.source != source);
+        self.changed.clear();
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.changed.is_empty()
+    }
+
+    /// These come from where they are saved.
+    pub fn read(all: Vec<Mark>) -> Marks {
+        Marks {
+            all,
+            changed: vec![],
+        }
+    }
+
+    /// Those that changed since they were saved, which they are now.
+    pub fn saved(&mut self) -> Vec<Mark> {
+        let mut changed = std::mem::take(&mut self.changed);
+        changed.sort_unstable();
+        changed.dedup();
+        changed.into_iter().map(|i| self.all[i].clone()).collect()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct Episode {
@@ -364,7 +420,6 @@ pub struct Settings {
     pub number_keys: bool,
     pub find_qualities: bool,
 
-    pub native_player: bool,
     pub prefer_hls: bool,
     pub background_audio: bool,
     pub auto_pip: bool,
@@ -400,7 +455,6 @@ impl Default for Settings {
             low_latency: false,
             number_keys: false,
             find_qualities: true,
-            native_player: true,
             prefer_hls: true,
             background_audio: true,
             auto_pip: true,

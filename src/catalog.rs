@@ -1,9 +1,12 @@
 //! The channels of one kind from one source, in the order the provider lists
 //! them. They stand in a file of plain columns which the system maps into
-//! memory, so opening one reads next to nothing.
+//! memory, so opening one reads next to nothing. A file is never changed: a
+//! new list is a new file, which takes the place of the old one once it is
+//! whole and on the disk.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::fs::File;
+use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -13,12 +16,12 @@ use memchr::memmem;
 
 use crate::util::hash;
 
-const MAGIC: u64 = u64::from_le_bytes(*b"brenTV\0\x01");
+const MAGIC: u64 = u64::from_le_bytes(*b"brenTV\0\x02");
 /// No group.
 pub const NONE: u32 = u32::MAX;
 
 /// The columns, in the order they have in the file. One whose values are all
-/// zero is left out.
+/// zero is left out. New ones go to the end: files without them stay good.
 #[derive(Clone, Copy)]
 enum Col {
     /// The provider's number, or a hash of what tells playlist entries apart.
@@ -44,7 +47,9 @@ enum Col {
     Groups,
 }
 const COLS: usize = 12;
-const HEAD: usize = 2 + COLS;
+/// Numbers before the lengths of the columns: [`MAGIC`], a hash of all that
+/// comes after it, the list's mark, how many rows and how many columns.
+const HEAD: usize = 5;
 
 struct Map(*const u8, usize);
 // Nothing writes to a mapped file: a new one takes its place.
@@ -63,6 +68,8 @@ pub struct Part {
     pub source: u32,
     pub kind: u8,
     pub count: usize,
+    /// Tells the provider's list this is from later ones.
+    pub mark: u64,
     map: Map,
     cols: [(usize, usize); COLS],
     /// The number of its first row among those of all parts.
@@ -72,7 +79,6 @@ pub struct Part {
     /// The numbers of its groups among those of all parts.
     pub groups: Vec<u32>,
     lower: OnceCell<Vec<u8>>,
-    by_name: OnceCell<Vec<u32>>,
 }
 
 /// An entry as it is imported.
@@ -158,13 +164,7 @@ impl Builder {
             text => Self::text(&mut self.texts, text) + 1,
         };
         let (guide, headers) = (optional(row.guide), optional(row.headers));
-        let from = self.names.len();
-        self.names.extend_from_slice(row.name.as_bytes());
-        for b in &mut self.names[from..] {
-            if b.is_ascii_control() {
-                *b = b' ';
-            }
-        }
+        self.names.extend_from_slice(plain(row.name).as_bytes());
         let end = self.names.len() as u32;
         self.names.push(b'\n');
         self.id.push(row.id);
@@ -205,9 +205,8 @@ impl Builder {
         self.texts.extend_from_slice(&piece.texts);
     }
 
-    /// Writes the file. Its size is all that must be right before it is used:
-    /// what is lost to a power failure can be fetched again.
-    pub fn write(&self, path: &Path) -> Result<()> {
+    /// Writes the file, which is on the disk when this ends.
+    pub fn write(&self, path: &Path, mark: u64) -> Result<()> {
         fn bytes<T: Copy + PartialEq + Default>(column: &[T], keep: bool) -> &[u8] {
             if !keep && column.iter().all(|v| *v == T::default()) {
                 return &[];
@@ -224,20 +223,32 @@ impl Builder {
         if total > u32::MAX as usize {
             bail!("The list is too large");
         }
-        let mut head = vec![MAGIC, self.id.len() as u64];
+        let mut head = vec![mark, self.id.len() as u64, columns.len() as u64];
         head.extend(columns.iter().map(|c| c.len() as u64));
-        let mut out = File::create(path)?;
-        out.write_all(
-            &head
-                .iter()
-                .flat_map(|n| n.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
+        let head: Vec<u8> = head.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let sum = hash(&[&[&head[..]], &columns[..]].concat());
+        let mut out = fs::File::create(path)?;
+        out.write_all(&[MAGIC, sum].map(u64::to_le_bytes).concat())?;
+        out.write_all(&head)?;
         for column in columns {
             out.write_all(column)?;
             out.write_all(&[0; 7][..column.len().next_multiple_of(8) - column.len()])?;
         }
+        out.sync_data()?;
         Ok(())
+    }
+}
+
+/// Where a list is, for another thread to look at it.
+pub struct File {
+    pub path: PathBuf,
+    pub source: u32,
+    pub kind: u8,
+}
+
+impl File {
+    pub fn is_whole(&self) -> bool {
+        Part::open(&self.path, self.source, self.kind).is_ok_and(|part| part.is_whole())
     }
 }
 
@@ -250,9 +261,9 @@ impl Part {
     }
 
     pub fn open(path: &Path, source: u32, kind: u8) -> Result<Part> {
-        let file = File::open(path)?;
+        let file = fs::File::open(path)?;
         let size = file.metadata()?.len() as usize;
-        if size < HEAD * 8 {
+        if size < HEAD * 8 || !size.is_multiple_of(8) {
             bail!("The list is incomplete");
         }
         let (read, share) = (libc::PROT_READ, libc::MAP_SHARED);
@@ -262,11 +273,17 @@ impl Part {
             bail!("The list cannot be read");
         }
         let map = Map(at as *const u8, size);
-        let head = unsafe { std::slice::from_raw_parts(map.0.cast::<u64>(), HEAD) };
-        let count = head[1] as usize;
+        let head = unsafe { std::slice::from_raw_parts(map.0.cast::<u64>(), size / 8) };
+        let (count, columns) = (head[3] as usize, head[4] as usize);
+        let Some(lengths) = head.get(HEAD..HEAD + columns.min(size)) else {
+            bail!("The list is incomplete");
+        };
+        if head[0] != MAGIC || count > size {
+            bail!("The list is not one of this brenTV");
+        }
         let mut cols = [(0, 0); COLS];
-        let mut end = HEAD * 8;
-        for (i, (col, len)) in cols.iter_mut().zip(&head[2..]).enumerate() {
+        let mut end = (HEAD + columns) * 8;
+        for (i, len) in lengths.iter().enumerate() {
             let len = *len as usize;
             let width = match i {
                 0 => 8,
@@ -274,11 +291,13 @@ impl Part {
                 8 => 2,
                 _ => 0,
             };
-            let fits = width == 0 || len == count.saturating_mul(width) || (len == 0 && i > 0);
-            if head[0] != MAGIC || len > size || count > size || !fits {
-                bail!("The list is not one of brenTV");
+            let fits = width == 0 || len == count * width || (len == 0 && i > 0);
+            if len > size || !fits {
+                bail!("The list is damaged");
             }
-            *col = (end, len);
+            if let Some(col) = cols.get_mut(i) {
+                *col = (end, len);
+            }
             end = (end + len).next_multiple_of(8);
         }
         if end != size {
@@ -288,18 +307,33 @@ impl Part {
             source,
             kind,
             count,
+            mark: head[2],
             map,
             cols,
             base: 0,
             flags: vec![0; count],
             groups: vec![],
             lower: OnceCell::new(),
-            by_name: OnceCell::new(),
         })
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.map.0, self.map.1) }
+    }
+
+    /// Whether every byte is as it was written. That reads all of them, so
+    /// it is not for the interface.
+    pub fn is_whole(&self) -> bool {
+        let all = self.bytes();
+        let number = |i: usize| u64::from_le_bytes(*all[i * 8..].first_chunk().unwrap_or(&[0; 8]));
+        let mut at = (HEAD + number(4) as usize) * 8;
+        let mut parts = vec![&all[16..at]];
+        // `open` found that they fit.
+        for len in (HEAD..at / 8).map(number) {
+            parts.push(&all[at..at + len as usize]);
+            at = (at + len as usize).next_multiple_of(8);
+        }
+        hash(&parts) == number(1)
     }
 
     fn column<T>(&self, col: Col) -> &[T] {
@@ -333,7 +367,7 @@ impl Part {
         from..(ends.get(row).map_or(from, |e| *e as usize)).max(from)
     }
 
-    fn name_bytes(&self, row: usize) -> &[u8] {
+    pub fn name_bytes(&self, row: usize) -> &[u8] {
         self.column(Col::Names)
             .get(self.name_range(row))
             .unwrap_or(&[])
@@ -401,29 +435,6 @@ impl Part {
             .map(|at| self.text(*at))
     }
 
-    /// Rows in the order of their names, byte by byte.
-    pub fn by_name(&self) -> &[u32] {
-        self.by_name.get_or_init(|| {
-            let mut all: Vec<(u64, u32)> = (0..self.count)
-                .map(|row| {
-                    let mut first = [0; 8];
-                    let name = self.name_bytes(row);
-                    let n = name.len().min(8);
-                    first[..n].copy_from_slice(&name[..n]);
-                    (u64::from_be_bytes(first), row as u32)
-                })
-                .collect();
-            all.sort_unstable_by(|a, b| {
-                let rest = || {
-                    self.name_bytes(a.1 as usize)
-                        .cmp(self.name_bytes(b.1 as usize))
-                };
-                a.0.cmp(&b.0).then_with(rest).then(a.1.cmp(&b.1))
-            });
-            all.into_iter().map(|(_, row)| row).collect()
-        })
-    }
-
     /// Tells `found` of the rows whose names have all `words` in them, which
     /// must be in lower case.
     pub fn search(&self, words: &[&[u8]], mut found: impl FnMut(usize)) {
@@ -463,5 +474,127 @@ impl Part {
 
 /// Tells entries of playlists apart: an address can come under two names.
 pub fn playlist_id(url: &str, name: &str) -> u64 {
-    hash(&[url.as_bytes(), name.as_bytes()])
+    hash(&[url.as_bytes(), plain(name).as_bytes()])
+}
+
+/// A name as the catalog has it: control characters are spaces.
+pub fn plain(name: &str) -> Cow<'_, str> {
+    match name.bytes().any(|b| b.is_ascii_control()) {
+        true => name.replace(|c: char| c.is_ascii_control(), " ").into(),
+        false => name.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(folder: &Path) -> PathBuf {
+        let mut list = Builder::default();
+        for i in 0..300u64 {
+            let name = format!("Channel {i}");
+            list.add(&Row {
+                id: i * 3,
+                place: i as u32,
+                name: &name,
+                group: Some((i as usize % 4, ["A", "B", "C", "D"][i as usize % 4])),
+                link: "ts",
+                guide: if i % 5 == 0 { &name } else { "" },
+                ..Default::default()
+            });
+        }
+        let path = folder.join("1-live");
+        list.write(&path, 42).unwrap();
+        path
+    }
+
+    /// Everything one can ask of a list.
+    fn walk(part: &Part) -> usize {
+        let mut all = part.group_names().map(str::len).sum::<usize>();
+        for row in 0..part.count {
+            all += part.name(row).len() + part.link(row).len() + part.guide(row).len();
+            all += part.headers(row).len() + part.place(row) as usize + part.group(row) as usize;
+            all += part.days(row) as usize + part.quality(row) as usize;
+        }
+        part.search(&[b"channel 2", b"7"], |row| all += row);
+        all
+    }
+
+    #[test]
+    fn damage_is_found_and_harms_nobody() {
+        let folder = std::env::temp_dir().join(format!("brentv-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = list(&folder);
+        let whole = std::fs::read(&path).unwrap();
+        let part = Part::open(&path, 1, 0).unwrap();
+        assert!(part.is_whole());
+        assert_eq!(
+            (part.count, part.mark, part.name(299)),
+            (300, 42, "Channel 299")
+        );
+        let expect = walk(&part);
+        let mut seed = 7u64;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let (mut refused, mut found) = (0, 0);
+        for round in 0..4000 {
+            let mut bad = whole.clone();
+            match round % 4 {
+                // Most of what is wrong is in the head.
+                0 => bad[random(136)] ^= 1 << random(8),
+                1 => bad[random(whole.len())] ^= 1 << random(8),
+                2 => bad.truncate(random(whole.len())),
+                _ => {
+                    let at = random(whole.len());
+                    let end = (at + random(4096)).min(whole.len());
+                    bad[at..end].fill(if random(2) == 0 { 0 } else { 0xff });
+                }
+            }
+            if bad == whole {
+                continue;
+            }
+            // Another file, as the old one is still mapped.
+            let path = folder.join("bad");
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, &bad).unwrap();
+            let Ok(part) = Part::open(&path, 1, 0) else {
+                refused += 1;
+                continue;
+            };
+            let same = walk(&part) == expect && part.mark == 42;
+            // Only the bytes between columns say nothing.
+            assert!(!part.is_whole() || same, "round {round}");
+            found += !part.is_whole() as usize;
+        }
+        assert!(refused > 1000 && found > 1000, "{refused} {found}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What a later version adds to the end, an earlier one passes over.
+    #[test]
+    fn other_numbers_of_columns_are_fine() {
+        let folder = std::env::temp_dir().join(format!("brentv-columns-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = list(&folder);
+        let old = std::fs::read(&path).unwrap();
+        let words = |from: usize, to: usize| old[from * 8..to * 8].to_vec();
+        // One more column of 16 bytes.
+        let mut head = words(2, HEAD + COLS);
+        head[16..24].copy_from_slice(&(COLS as u64 + 1).to_le_bytes());
+        head.extend(16u64.to_le_bytes());
+        let more = [&head[..], &old[(HEAD + COLS) * 8..], &[9; 16]].concat();
+        let whole = [&words(0, 2)[..], &more].concat();
+        let new = folder.join("more");
+        std::fs::write(&new, &whole).unwrap();
+        let (a, b) = (
+            Part::open(&path, 1, 0).unwrap(),
+            Part::open(&new, 1, 0).unwrap(),
+        );
+        assert_eq!(walk(&a), walk(&b));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

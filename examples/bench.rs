@@ -126,7 +126,7 @@ fn main() {
             std::fs::write(&source.url, &m3u).unwrap();
         }
         let from = Instant::now();
-        let has = [0, 1, 2].map(|k| store.has(source.id, k));
+        let has = store.lists(source.id);
         let new = refresh(store.source(source.id).unwrap().clone(), has, &data);
         let read = milliseconds(from);
         if let Some(e) = &new.stats.error {

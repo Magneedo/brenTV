@@ -22,6 +22,8 @@ pub struct Link {
 /// What mpv says that somebody here wants to know.
 pub enum Heard {
     Loaded,
+    /// It goes to another place of the file.
+    Seek,
     /// The file ended: its entry, and whether something went wrong or the
     /// stream just ended, rather than somebody having stopped it.
     Ended(Option<i64>, bool),
@@ -93,6 +95,7 @@ fn understand(line: &str) -> Option<Heard> {
     let entry = |m: &Value| m["playlist_entry_id"].as_i64();
     Some(match m["event"].as_str() {
         Some("file-loaded") => Heard::Loaded,
+        Some("seek") => Heard::Seek,
         Some("end-file") => {
             let ended = matches!(m["reason"].as_str(), Some("error" | "eof"));
             Heard::Ended(entry(&m), ended)

@@ -100,6 +100,8 @@ fn edit(
 ) {
     let look = if label == PATH {
         dialog::Look::Address
+    } else if label == NUMBER {
+        dialog::Look::Number
     } else {
         dialog::Look::Text
     };
@@ -115,6 +117,7 @@ fn edit(
 }
 
 const PATH: &str = "Absolute folder path";
+const NUMBER: &str = "Number";
 
 fn edit_number(app: &mut App, title: &'static str, value: i64, most: i64, set: fn(&mut App, i64)) {
     let wrong = "Enter a whole number in the range shown";
@@ -128,7 +131,7 @@ fn edit_number(app: &mut App, title: &'static str, value: i64, most: i64, set: f
     edit(
         app,
         title,
-        "Number",
+        NUMBER,
         &value.to_string(),
         wrong,
         apply,
@@ -305,7 +308,7 @@ impl Sections {
                 },
             );
         }
-        rows.note("Requires ffmpeg: pacman -S ffmpeg\nSchedules run while brenTV is open. Missed starts are marked Missed.");
+        rows.note("Needs ffmpeg (on Arch: pacman -S ffmpeg).\nSchedules run while brenTV is open. Missed starts are marked Missed.");
     }
 
     fn downloads(&self, app: &mut App, rows: &mut Rows) {
@@ -438,7 +441,7 @@ impl Sections {
     fn search(&self, app: &mut App, rows: &mut Rows) {
         let s = &mut app.store.state.settings;
         if LINUX {
-            let more = "1–8 changes pages; Home/End moves to the ends of a list";
+            let more = "1–7 changes pages; Home/End moves to the ends of a list";
             let mut changed = rows.switch("Keyboard shortcuts", more, &mut s.shortcuts);
             let list = rows.item("Keyboard shortcut list", "Also ? outside text fields");
             let more = "Digits then Enter, in provider order; applies next launch";
@@ -764,6 +767,7 @@ fn summary(stats: &Stats) -> String {
 }
 
 pub type Results = Vec<(String, Stats)>;
+pub type AndThen = Box<dyn FnOnce(&mut App, Results) + Send>;
 
 pub fn show_results(app: &mut App, results: Results) {
     let mut dialog = Dialog::new("Refresh results");
@@ -792,21 +796,29 @@ pub fn show_results(app: &mut App, results: Results) {
 }
 
 impl App {
-    /// Fetches the lists of these sources; `done` gets how that went.
+    /// Fetches the lists of these sources, after those that are fetched now;
+    /// `done` gets how that went.
     pub fn refresh(
         &mut self,
         ids: Vec<u32>,
         done: impl FnOnce(&mut App, Results) + Send + 'static,
     ) {
+        self.refreshes.push_back((ids, Box::new(done)));
+        self.next_refresh();
+    }
+
+    fn next_refresh(&mut self) {
         if self.refreshing {
-            return self.say("The sources are being refreshed already.");
+            return;
         }
+        let Some((ids, done)) = self.refreshes.pop_front() else {
+            return;
+        };
         self.refreshing = true;
-        let has = |id| [0, 1, 2].map(|kind| self.store.has(id, kind));
-        let sources = ids
+        let sources: Vec<_> = ids
             .iter()
-            .filter_map(|id| Some((self.store.source(*id)?.clone(), has(*id))));
-        let sources: Vec<_> = sources.collect();
+            .filter_map(|id| Some((self.store.source(*id)?.clone(), self.store.lists(*id))))
+            .collect();
         let folder = self.store.folder.clone();
         work(
             move || {
@@ -833,6 +845,7 @@ impl App {
                 }
                 app.titles.clear();
                 done(app, results);
+                app.next_refresh();
             },
         );
     }
@@ -856,8 +869,7 @@ impl App {
     /// Before anybody asked for it: only failures are told at length.
     pub(super) fn refresh_on_start(&mut self) {
         self.refresh_all(|app, results| {
-            let failed = |s: &Stats| s.error.is_some() || s.kinds.iter().any(|k| k.error.is_some());
-            if results.iter().any(|r| failed(&r.1)) {
+            if results.iter().any(|r| r.1.error.is_some()) {
                 return show_results(app, results);
             }
             let lines: Vec<String> = results.iter().map(|r| summary(&r.1)).collect();
@@ -918,7 +930,8 @@ impl Page for Sections {
                 }
                 let top = c.y;
                 let place = c.take(72.0);
-                if ui.tile(ui.id(("section", i)), place.inset(BORDER, BORDER), *icon, title, more).clicked {
+                let inside = place.inset(BORDER, BORDER);
+                if ui.tile_before(ui.id(("section", i)), inside, *icon, title, more, 32.0).clicked {
                     self.open[i] = !self.open[i];
                     ui.again();
                 }

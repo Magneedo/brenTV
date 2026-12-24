@@ -209,8 +209,6 @@ struct Scroll {
     max: f32,
     view: f32,
     speed: f32,
-    /// Pulled beyond its top by this much.
-    pull: f32,
     /// When it last moved.
     moved: f64,
     /// On its way: from where, to where and since when.
@@ -230,6 +228,9 @@ pub struct MenuItem {
     pub label: String,
     pub value: usize,
 }
+
+/// The value of a menu's first line if it only says what the menu is about.
+pub const HEAD: usize = usize::MAX;
 
 enum Popup {
     Menu {
@@ -264,6 +265,17 @@ pub enum Cursor {
     Beam,
 }
 
+/// What is typed into a field, for the keyboard on the screen.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[repr(i32)]
+pub enum Keys {
+    #[default]
+    Text,
+    /// An address, not prose.
+    Address,
+    Numbers,
+}
+
 /// A text field the system draws itself (iOS).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Native {
@@ -272,7 +284,7 @@ pub struct Native {
     pub text: String,
     pub hint: String,
     pub secret: bool,
-    pub address: bool,
+    pub keys: Keys,
 }
 
 pub struct Ui {
@@ -288,6 +300,8 @@ pub struct Ui {
     pub square: bool,
     device: f32,
     zoom: f32,
+    /// How large the person has the system write; everything follows.
+    pub text: f32,
     /// Text fields are the system's, and nothing is shown as focused.
     pub phone: bool,
     /// Seconds since the start.
@@ -315,7 +329,6 @@ pub struct Ui {
     /// A row being swiped, and how far.
     pub swipe: Option<(Id, f32)>,
 
-    pulled: Option<Id>,
     key: Option<(Key, String)>,
     commit: Option<String>,
     preedit: String,
@@ -366,7 +379,6 @@ pub struct Ui {
 /// The button of a message.
 const TOAST: Id = 2;
 const SLOP: f32 = 12.0;
-const PULL: f32 = 80.0;
 const HOLD: f64 = 0.5;
 const SLIDE: f64 = 0.18;
 
@@ -383,6 +395,7 @@ impl Ui {
             square: false,
             device: 1.0,
             zoom: 1.0,
+            text: 1.0,
             phone: cfg!(target_os = "ios"),
             now: 0.0,
             mods: Mods::default(),
@@ -400,7 +413,6 @@ impl Ui {
             typed: None,
             clip: Rect::default(),
             swipe: None,
-            pulled: None,
             key: None,
             commit: None,
             preedit: String::new(),
@@ -462,7 +474,7 @@ impl Ui {
         // Never narrower than 280 points, so a large zoom can't make a phone
         // unusable.
         let points = width.min(height) as f32 / self.device;
-        let zoom = self.zoom.min((points / 280.0).max(1.0));
+        let zoom = (self.zoom * self.text).min((points / 280.0).max(1.0));
         let scale = self.device * zoom;
         self.canvas.resize(width, height, scale);
         (self.width, self.height) = (width as f32 / scale, height as f32 / scale);
@@ -496,14 +508,17 @@ impl Ui {
         self.again
     }
 
-    /// Whether a list was pulled down far enough to be loaded again.
-    pub fn pulled(&mut self, id: Id) -> bool {
-        self.pulled.take_if(|p| *p == id).is_some()
-    }
-
     /// One whole pixel of the screen.
     pub fn pixel(&self) -> f32 {
         1.0 / self.canvas.scale
+    }
+
+    /// The keyboard of the screen covers this much of the window.
+    pub fn set_keyboard(&mut self, height: f32) {
+        if self.keyboard != height {
+            self.keyboard = height;
+            self.reveal = true;
+        }
     }
 
     // --- Events ---
@@ -544,6 +559,11 @@ impl Ui {
             }
             Event::Key(key, text) => {
                 self.touch = false;
+                // Caps Lock doesn't make another key of it.
+                let key = match key {
+                    Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
+                    key => key,
+                };
                 self.key = Some((key, text));
             }
             Event::KeyUp(Key::Enter) => {
@@ -650,17 +670,12 @@ impl Ui {
                 p.scrolling = self.scroller().map(|h| h.id);
                 self.pointer = start;
                 p.id = None;
+                self.end_typing(p.start);
                 self.again = true;
             }
         }
         if let Some(s) = p.scrolling.and_then(|id| self.scrolls.get_mut(&id)) {
-            let next = s.offset - by.1 - s.pull;
-            s.pull = if s.pull > 0.0 || s.offset == 0.0 {
-                -next.min(0.0)
-            } else {
-                0.0
-            };
-            s.offset = next.clamp(0.0, s.max);
+            s.offset = (s.offset - by.1).clamp(0.0, s.max);
             s.moved = self.now;
             self.again = true;
         }
@@ -686,6 +701,22 @@ impl Ui {
                 held: p.held,
             };
             self.drag = Some((id, drag));
+        }
+    }
+
+    /// Whether the keyboard writes into a field that has this point, with the
+    /// buttons in it.
+    fn in_field(&self, at: Point) -> bool {
+        let focus = self.focus[self.top];
+        let mut own = self.hits.iter().filter(|h| focus == Some(h.id));
+        own.any(|h| h.sense & WRITE != 0 && h.rect.has(at))
+    }
+
+    /// A finger does something elsewhere on the page: the keyboard of the
+    /// screen makes room.
+    fn end_typing(&mut self, at: Point) {
+        if self.touch && self.top == 0 && !self.in_field(at) {
+            self.focus[0] = None;
         }
     }
 
@@ -716,7 +747,7 @@ impl Ui {
             1
         };
         self.clicks = (count, self.now, at);
-        if hit.is_none_or(|h| h.sense & FOCUS == 0 || h.sense & WRITE != 0) {
+        if hit.is_none_or(|h| h.sense & FOCUS == 0 || h.sense & WRITE != 0) && !self.in_field(at) {
             self.focus[self.top] = None;
         }
         self.press = Some(Press {
@@ -744,14 +775,11 @@ impl Ui {
             self.send_drag(p, true);
         } else if let Some(id) = p.scrolling {
             let still = self.now - p.moved_at > 0.05;
-            if let Some(s) = self.scrolls.get_mut(&id) {
-                if std::mem::take(&mut s.pull) > PULL {
-                    self.pulled = Some(id);
-                } else if !still {
-                    s.speed = -p.speed.1;
-                }
+            if let Some(s) = self.scrolls.get_mut(&id).filter(|_| !still) {
+                s.speed = -p.speed.1;
             }
         } else if !p.held && self.under(TAP | DRAG | PAN).map(|h| h.id) == p.id {
+            self.end_typing(p.at);
             self.clicked = p.id;
         }
         self.hover();
@@ -793,6 +821,8 @@ impl Ui {
     /// event is needed.
     pub fn tick(&mut self) -> bool {
         self.again = true;
+        // The pass may have to wait, for as long as nobody sees the window.
+        self.wake = self.wake.filter(|at| *at > self.now);
         if let Some(mut p) = self.press
             && self.touch
             && !p.held
@@ -882,7 +912,6 @@ impl Ui {
         self.wheel = None;
         self.pinch = None;
         self.reveal &= self.again;
-        self.pulled = None;
         if self.press.is_none() && self.swipe.take().is_some() {
             self.again = true;
         }
@@ -1058,6 +1087,9 @@ impl Ui {
         let clicked = entered || self.clicked == Some(id);
         if clicked && focus && self.is_top() && (!self.phone || sense & WRITE != 0) {
             self.focus[self.top] = Some(id);
+            if sense & WRITE != 0 {
+                (self.reveal, self.again) = (true, true);
+            }
         }
         Tap {
             id,
@@ -1066,7 +1098,7 @@ impl Ui {
             clicked,
             secondary: self.secondary == Some(id),
             held,
-            focused: has && self.keys && !self.phone,
+            focused: has && self.keys,
         }
     }
 
@@ -1170,7 +1202,8 @@ impl Ui {
     /// Tab and the arrow keys, when nothing else took them.
     fn move_focus(&mut self) {
         let Some((key, _)) = self.key else { return };
-        if self.mods.ctrl || self.mods.alt || self.mods.logo || self.phone {
+        // VoiceOver goes its own ways.
+        if !self.plain() || self.phone && self.listen {
             return;
         }
         let spots = self
@@ -1248,7 +1281,8 @@ impl Ui {
 
     /// Whether the button of the message was pressed.
     pub fn was_toasted(&mut self) -> bool {
-        let clicked = self.clicked == Some(TOAST);
+        let own = self.focus[self.top] == Some(TOAST) && self.toast.is_some();
+        let clicked = self.clicked == Some(TOAST) || own && self.pressed(Key::Enter);
         if clicked {
             self.clicked = None;
             self.toast = None;

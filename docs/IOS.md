@@ -27,9 +27,10 @@ Never put certificates, keys or pairing files into a repository.
 
 ## Playback
 
-Everything plays in Apple's own player, with its controls, AirPlay, subtitles
-and Picture in Picture. Sound goes on in the background if you want it to, and
-the lock screen has the usual buttons. Settings → Playback has the switches.
+Everything plays in Apple's own player, with its controls, subtitles and Picture
+in Picture. AirPlay can only take what plays without being converted, and hasn't
+been tried. Sound goes on in the background if you want it to, and the lock
+screen has the usual buttons. Settings → Playback has the switches.
 
 Apple's player knows H.264 and HEVC pictures and AAC, AC-3 and E-AC-3 sound, and
 only in some containers. brenTV looks at a stream first and converts what
@@ -44,8 +45,11 @@ provider:
   an English one if there is any, can be turned on. This takes about the
   film's size of free space until the player closes.
 
-Pictures and sound that Apple knows are copied as they are. Others are encoded
-again by the phone's own encoder.
+Pictures and sound that Apple knows are copied as they are. Other pictures are
+encoded again by the phone's encoder, other sound by FFmpeg's.
+
+On iOS 15 a source with a user agent of its own for streams can't be played
+directly: Apple's player takes one only from iOS 16.
 
 ## Files
 

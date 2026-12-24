@@ -40,7 +40,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
   }
 
   static let shared = Player()
-  private let player = AVPlayer()
+  /// A new one for each video, which goes away together with its screen: if
+  /// they part while a subtitle shows, Apple's code draws it forever.
+  private var player = AVPlayer()
+  private var clock: Any?
   private var video: Video?
   /// What shows it. Without one, nothing is open.
   private var screen: AVPlayerViewController?
@@ -60,9 +63,6 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
   override private init() {
     super.init()
     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-    player.addPeriodicTimeObserver(
-      forInterval: CMTime(value: 1, timescale: 2), queue: .main
-    ) { [unowned self] _ in tick() }
     on(UIApplication.didEnterBackgroundNotification) { [unowned self] _ in
       // The small picture needs a moment to come up.
       DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.goOnUnseen() }
@@ -70,6 +70,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     on(UIApplication.willEnterForegroundNotification) { [unowned self] _ in
       guard let screen else { return }
       screen.player = player
+      if isPlaced, !isCorner, !player.isExternalPlaybackActive {
+        // The picture can stay black otherwise.
+        player.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+      }
       if !begun, player.currentItem?.status != .failed { wait() }
     }
     on(AVAudioSession.interruptionNotification) { [unowned self] in interruption($0) }
@@ -89,7 +93,6 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
       if news.object as? AVPlayerItem === player.currentItem { fail() }
     }
     listenToRemote()
-    Screen.main.onReturn = { [unowned self] in check() }
   }
 
   private func on(_ name: Notification.Name, _ act: @escaping (Notification) -> Void) {
@@ -107,7 +110,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     let item = AVPlayerItem(asset: asset)
     let screen = AVPlayerViewController()
     self.screen = screen
-    var seek = true
+    // Live starts where the player puts it.
+    var seek = video.start > 0 || video.whole
+    isPlaced = !seek
+    Screen.main.onReturn = { [unowned self] in check() }
     watched = [
       item.observe(\.status) { [weak self] item, _ in
         DispatchQueue.main.async {
@@ -131,6 +137,9 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         DispatchQueue.main.async { self?.notice() }
       },
     ]
+    clock = player.addPeriodicTimeObserver(
+      forInterval: CMTime(value: 1, timescale: 2), queue: .main
+    ) { [unowned self] _ in tick() }
     player.audiovisualBackgroundPlaybackPolicy = video.background ? .continuesIfPossible : .pauses
     player.replaceCurrentItem(with: item)
     screen.player = player
@@ -165,12 +174,14 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     guard let screen else { return }
     tick()
     self.screen = nil
+    // The small picture may hold on to its screen.
+    if isCorner { screen.player = nil }
     (wanted, interrupted, isCorner) = (false, false, false)
     patience?.cancel()
     watched = []
     player.pause()
-    screen.player = nil
-    player.replaceCurrentItem(with: nil)
+    if let clock { player.removeTimeObserver(clock) }
+    player = AVPlayer()
     remote.forEach { $0.isEnabled = false }
     info = [:]
     MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -203,7 +214,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
       guard screen === self.screen, screen.presentedViewController == nil else { return }
       if video.quiet && !begun { return close(failed: true) }
       let text = video.live
-        ? "Apple’s player could not play this provider format. Try another feed for this channel."
+        ? "Apple’s player could not play this channel. It may be offline, or in a format it does not know."
         : "Apple’s player could not play this format. Open an existing file in Media to prepare MP4, or use Download for a new copy."
       let alert = UIAlertController(title: "Cannot Play Video", message: text, preferredStyle: .alert)
       alert.addAction(UIAlertAction(title: "Close", style: .default) { [self] _ in close() })
@@ -218,27 +229,31 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 
   // MARK: Playing
 
-  private func resume() {
+  /// False if the system doesn't want sound now, as in a call.
+  private func start() -> Bool {
+    guard (try? AVAudioSession.sharedInstance().setActive(true)) != nil else { return false }
     wanted = true
-    do {
-      try AVAudioSession.sharedInstance().setActive(true)
-      player.play()
-    } catch {
-      fail()
-    }
+    player.play()
+    return true
   }
 
-  private func pause() {
+  private func resume() {
+    if !start() { fail() }
+  }
+
+  @discardableResult private func pause() -> Bool {
     (wanted, interrupted) = (false, false)
     player.pause()
+    return true
   }
 
   private func release() {
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 
-  private func seek(_ seconds: Double) {
+  private func seek(_ seconds: Double) -> Bool {
     player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
+    return true
   }
 
   private var position: Double {
@@ -324,14 +339,14 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     center.previousTrackCommand.isEnabled = false
     center.skipForwardCommand.preferredIntervals = [15]
     center.skipBackwardCommand.preferredIntervals = [15]
-    let add = { [self] (command: MPRemoteCommand, act: @escaping (MPRemoteCommandEvent) -> Void) in
+    let add = { [self] (command: MPRemoteCommand, act: @escaping (MPRemoteCommandEvent) -> Bool) in
       command.isEnabled = false
       command.addTarget { [self] event in
         let work = { [self] () -> MPRemoteCommandHandlerStatus in
           guard screen != nil else { return .noSuchContent }
-          act(event)
+          let done = act(event)
           tick()
-          return .success
+          return done ? .success : .commandFailed
         }
         return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
       }
@@ -340,16 +355,17 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     let skip = { (event: MPRemoteCommandEvent) in
       (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
     }
-    add(center.playCommand) { [self] _ in resume() }
+    add(center.playCommand) { [self] _ in start() }
     add(center.pauseCommand) { [self] _ in pause() }
     add(center.togglePlayPauseCommand) { [self] _ in
-      player.timeControlStatus == .paused ? resume() : pause()
+      player.timeControlStatus == .paused ? start() : pause()
     }
     // Only for what has a beginning.
     add(center.skipForwardCommand) { [self] in seek(position + skip($0)) }
     add(center.skipBackwardCommand) { [self] in seek(position - skip($0)) }
     add(center.changePlaybackPositionCommand) { [self] in
-      if let event = $0 as? MPChangePlaybackPositionCommandEvent { seek(event.positionTime) }
+      guard let event = $0 as? MPChangePlaybackPositionCommandEvent else { return false }
+      return seek(event.positionTime)
     }
   }
 
@@ -370,8 +386,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
   }
 
   func playerViewControllerDidStopPictureInPicture(_ screen: AVPlayerViewController) {
-    isCorner = false
     guard screen === self.screen else { return }
+    isCorner = false
     screen.presentingViewController == nil ? close() : goOnUnseen()
   }
 

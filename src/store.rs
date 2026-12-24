@@ -2,17 +2,20 @@
 //! and the questions the interface asks about both. It belongs to the
 //! interface's thread; other threads get copies of what they need.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::catalog::{self, FAVORITE, HIDDEN, Part};
 use crate::jobs;
 use crate::kind::{LIVE, MOVIE, PATHS, SERIES};
 use crate::refresh::Refresh;
+use crate::save::{self, Changes, Save};
 use crate::state::*;
 use crate::sync::Target;
 use crate::util::{hash, millis, now};
@@ -120,6 +123,10 @@ pub struct Store {
     pub folder: PathBuf,
     pub state: State,
     parts: Vec<Part>,
+    /// Sources with a list that cannot be read.
+    pub damaged: Vec<u32>,
+    /// All rows in the order of their names, byte by byte.
+    by_name: OnceCell<Vec<u32>>,
     pub groups: Vec<Group>,
     /// The rows of the marks.
     rows: Vec<Option<u32>>,
@@ -128,59 +135,84 @@ pub struct Store {
     pub generation: u32,
     /// Changes whenever a list could look different.
     pub version: u32,
+    /// Something but a mark changed since it was saved.
     changed: bool,
+    /// Lists came or went since.
+    moved: bool,
+    save: Option<Arc<Mutex<Save>>>,
+    /// Hashes of the parts of the state as they are saved.
+    saved: HashMap<String, u64>,
+    /// Sources removed since.
+    gone: Vec<u32>,
+    /// What was to be saved got lost: the next time all of it is.
+    whole: bool,
     /// Why nothing may be saved: the file was there but could not be read.
     pub broken: Option<String>,
+    /// What the person should know about the library.
+    pub notice: Option<String>,
     /// The person changed something that other devices should know.
     pub shared: bool,
 }
 
 impl Store {
     pub fn open(folder: &Path) -> Store {
-        let mut state = State::default();
-        let (mut broken, mut taken_over) = (None, false);
-        let path = folder.join("state.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(read) => {
-                    state = read;
-                    old::forget(folder);
-                }
-                Err(e) => broken = Some(format!("{} cannot be read: {e}", path.display())),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let path = folder.join(old::FILE);
-                match path.exists().then(|| old::read(folder)) {
-                    Some(Ok(read)) => (state, taken_over) = (read, true),
-                    Some(Err(e)) => {
-                        broken = Some(format!("{} cannot be read: {e:#}", path.display()))
-                    }
+        let (mut state, mut shows, mut broken) = (State::default(), None, None);
+        let (mut save, mut notice) = (None, None);
+        match Save::open(folder) {
+            Ok(found) => {
+                (save, notice) = (Some(found.save), found.notice);
+                match found.state {
+                    Some(own) => state = own,
+                    None if folder.join(old::FILE).exists() => match old::read(folder) {
+                        Ok((own, all)) => (state, shows) = (own, Some(all)),
+                        Err(e) => broken = Some(e),
+                    },
                     None => {}
                 }
             }
-            Err(e) => broken = Some(format!("{} cannot be read: {e}", path.display())),
+            Err(e) => broken = Some(e),
         }
-        state.settings.arrange();
-        state.marks.retain(Mark::is_used);
-        state.groups.retain(Mark::is_used);
+        let mut store = Store::new(folder, state);
+        store.save = save.map(|s| Arc::new(Mutex::new(s)));
+        store.broken =
+            broken.map(|e| format!("The library in {} cannot be read: {e:#}", folder.display()));
+        store.notice = notice;
+        if let Some(shows) = shows {
+            for show in shows {
+                let _ = store.save_show(&show);
+            }
+            store.adopt_jobs();
+            (store.changed, store.moved) = (true, true);
+        }
+        store
+    }
+
+    /// With the lists in the folder; nothing is saved.
+    pub fn new(folder: &Path, state: State) -> Store {
         let mut store = Store {
             folder: folder.into(),
             state,
             parts: vec![],
+            damaged: vec![],
+            by_name: OnceCell::new(),
             groups: vec![],
             rows: vec![],
             mark_of: HashMap::new(),
             generation: 0,
             version: 0,
             changed: false,
-            broken,
+            moved: false,
+            save: None,
+            saved: HashMap::new(),
+            gone: vec![],
+            whole: false,
+            broken: None,
+            notice: None,
             shared: false,
         };
+        store.state.settings.arrange();
+        store.state.groups.retain(Mark::is_used);
         store.load();
-        if taken_over {
-            store.adopt_jobs();
-            store.changed = true;
-        }
         store
     }
 
@@ -211,13 +243,14 @@ impl Store {
     /// Opens the files of all sources anew.
     pub fn load(&mut self) {
         self.parts.clear();
+        self.damaged.clear();
         for source in &self.state.sources {
-            for kind in 0..3 {
+            for kind in (0..3).filter(|k| source.imports[*k as usize]) {
                 let path = Part::path(&self.folder, source.id, kind);
-                if source.imports[kind as usize]
-                    && let Ok(part) = Part::open(&path, source.id, kind)
-                {
-                    self.parts.push(part);
+                match Part::open(&path, source.id, kind) {
+                    Ok(part) => self.parts.push(part),
+                    Err(_) if path.exists() => self.damaged.push(source.id),
+                    Err(_) => {}
                 }
             }
         }
@@ -228,6 +261,7 @@ impl Store {
     fn index(&mut self) {
         self.generation += 1;
         self.version += 1;
+        self.by_name.take();
         self.groups.clear();
         self.mark_of.clear();
         self.rows = vec![None; self.state.marks.len()];
@@ -290,13 +324,17 @@ impl Store {
                 continue;
             }
             wanted.sort_unstable();
-            let mut few = [0u64; 64];
-            for (id, _) in &wanted {
-                few[(id >> 6) as usize & 63] |= 1 << (id & 63);
+            // Bits which are set for these numbers and few others.
+            let mut few = vec![0u64; wanted.len().next_power_of_two().max(64)];
+            let at = |id: u64| (id >> 6) as usize & (few.len() - 1);
+            let places: Vec<_> = wanted.iter().map(|(id, _)| (at(*id), id & 63)).collect();
+            let last = few.len() - 1;
+            for (word, bit) in places {
+                few[word] |= 1 << bit;
             }
             let mut found = vec![];
             for (row, id) in part.ids().iter().enumerate() {
-                if few[(id >> 6) as usize & 63] >> (id & 63) & 1 == 0 {
+                if few[(id >> 6) as usize & last] >> (id & 63) & 1 == 0 {
                     continue;
                 }
                 let first = wanted.partition_point(|w| w.0 < *id);
@@ -321,21 +359,64 @@ impl Store {
         self.version += 1;
     }
 
-    /// Hands the state to the thread that writes, if it changed.
+    /// Hands what changed to the thread that writes.
     pub fn save(&mut self) {
-        if !std::mem::take(&mut self.changed) || self.broken.is_some() {
-            return;
-        }
-        let Ok(text) = serde_json::to_vec(&self.state) else {
+        let Some(save) = self.save.clone().filter(|_| self.broken.is_none()) else {
             return;
         };
-        let path = self.folder.join("state.json");
+        if !self.changed && self.state.marks.is_saved() && self.gone.is_empty() {
+            return;
+        }
+        let mut changes = Changes {
+            whole: std::mem::take(&mut self.whole),
+            lists: std::mem::take(&mut self.moved),
+            gone: std::mem::take(&mut self.gone),
+            marks: self.state.marks.saved(),
+            parts: vec![],
+        };
+        if changes.whole {
+            self.saved.clear();
+            changes.marks = self.state.marks.to_vec();
+        }
+        if std::mem::take(&mut self.changed) || changes.whole {
+            changes.parts = self.parts_to_save();
+        }
         jobs::run(jobs::Kind::Write, move || {
-            if let Err(e) = replace(&path, &text) {
-                let text = format!("Could not save: {e}. Check the free disk space.");
-                jobs::reply(move |app: &mut crate::app::App| app.trouble(text));
-            }
+            let mut save = save.lock().unwrap_or_else(|e| e.into_inner());
+            tell(save.write(&changes));
         });
+    }
+
+    /// The parts of the state that differ from what is saved, but for the
+    /// marks.
+    fn parts_to_save(&mut self) -> Vec<(String, String)> {
+        let Ok(serde_json::Value::Object(all)) = serde_json::to_value(&self.state) else {
+            return vec![];
+        };
+        let all = all
+            .into_iter()
+            .map(|(name, value)| (name, value.to_string()));
+        all.filter(|(name, text)| {
+            let new = hash(&[text.as_bytes()]);
+            self.saved.insert(name.clone(), new) != Some(new)
+        })
+        .collect()
+    }
+
+    /// Copies what is saved once a day.
+    pub fn back_up(&mut self) {
+        self.save();
+        if let Some(save) = self.save.clone().filter(|_| self.broken.is_none()) {
+            jobs::run(jobs::Kind::Write, move || {
+                let mut save = save.lock().unwrap_or_else(|e| e.into_inner());
+                tell(save.back_up());
+            });
+        }
+    }
+
+    /// What was to be saved got lost.
+    pub fn not_saved(&mut self) {
+        self.whole = true;
     }
 
     pub fn source(&self, id: u32) -> Option<&Source> {
@@ -360,10 +441,27 @@ impl Store {
             .is_some_and(|s| s.enabled && s.imports[kind as usize])
     }
 
-    pub fn has(&self, source: u32, kind: u8) -> bool {
-        self.parts
+    /// The files of all lists that are shown.
+    pub fn files(&self) -> Vec<catalog::File> {
+        let file = |p: &Part| catalog::File {
+            path: Part::path(&self.folder, p.source, p.kind),
+            source: p.source,
+            kind: p.kind,
+        };
+        self.parts.iter().map(file).collect()
+    }
+
+    /// The marks of the lists there are.
+    pub fn lists(&self, source: u32) -> crate::refresh::Marks {
+        let mut marks = [None; 3];
+        for part in self
+            .parts
             .iter()
-            .any(|p| p.source == source && p.kind == kind && p.count > 0)
+            .filter(|p| p.source == source && p.count > 0)
+        {
+            marks[part.kind as usize] = Some(part.mark);
+        }
+        marks
     }
 
     fn is_hidden(&self, part: &Part, row: usize) -> bool {
@@ -419,9 +517,7 @@ impl Store {
                     && (plain || self.is_hidden(part, row) == q.hidden)
             };
             let mut rows: Vec<u32> = Vec::new();
-            if words.is_empty() && q.sort != Sort::Provider {
-                rows.extend(part.by_name().iter().filter(|r| fits(**r as usize)));
-            } else if words.is_empty() && plain && group.is_none() {
+            if words.is_empty() && plain && group.is_none() {
                 rows.extend(0..part.count as u32);
             } else {
                 part.search(words, |row| {
@@ -429,28 +525,57 @@ impl Store {
                         rows.push(row as u32);
                     }
                 });
-                if q.sort != Sort::Provider {
-                    rows.sort_by(|a, b| part.name(*a as usize).cmp(part.name(*b as usize)));
-                }
             }
             if !rows.is_empty() {
                 lists.push((part, rows));
             }
         }
-        let mut all = match lists.len() {
-            0 => vec![],
-            1 => lists[0]
-                .1
-                .iter()
-                .map(|r| Id::Row(lists[0].0.base + r))
-                .collect(),
-            _ if q.sort == Sort::Provider => merge(&lists, |p, r| p.place(r as usize)),
-            _ => merge(&lists, |p, r| p.name(r as usize)),
-        };
-        if q.sort == Sort::Down {
-            all.reverse();
+        if q.sort != Sort::Provider {
+            return self.sorted(&lists, q.sort);
         }
-        all
+        match &lists[..] {
+            [(part, rows)] => rows.iter().map(|r| Id::Row(part.base + r)).collect(),
+            _ => merge(&lists),
+        }
+    }
+
+    /// The rows of `lists` in the order of their names.
+    fn sorted(&self, lists: &[(&Part, Vec<u32>)], sort: Sort) -> Vec<Id> {
+        if lists.is_empty() {
+            return vec![];
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            // Most names differ in the first few letters.
+            let mut all: Vec<(u128, u32)> = vec![];
+            for part in &self.parts {
+                all.extend((0..part.count).map(|row| {
+                    let (name, mut first) = (part.name_bytes(row), [0; 16]);
+                    let n = name.len().min(16);
+                    first[..n].copy_from_slice(&name[..n]);
+                    (u128::from_be_bytes(first), part.base + row as u32)
+                }));
+            }
+            let name = |row| {
+                let (part, row) = self.at(row);
+                part.name_bytes(row)
+            };
+            all.sort_unstable_by(|a, b| {
+                (a.0.cmp(&b.0))
+                    .then_with(|| name(a.1).cmp(name(b.1)))
+                    .then(a.1.cmp(&b.1))
+            });
+            all.into_iter().map(|(_, row)| row).collect()
+        });
+        let mut wanted = vec![false; by_name.len()];
+        for (part, rows) in lists {
+            rows.iter()
+                .for_each(|r| wanted[(part.base + r) as usize] = true);
+        }
+        let all = by_name.iter().filter(|r| wanted[**r as usize]);
+        match sort {
+            Sort::Down => all.rev().map(|r| Id::Row(*r)).collect(),
+            _ => all.map(|r| Id::Row(*r)).collect(),
+        }
     }
 
     fn list_groups(&self, q: &Query, words: &[&[u8]]) -> Vec<Id> {
@@ -491,6 +616,7 @@ impl Store {
                 View::History => mark.watched.is_some(),
                 _ => mark.favorite > 0,
             };
+            let wanted = wanted && (mark.episode.is_none() || !mark.hidden);
             // An episode goes with its series.
             let Some(row) = self.rows[i].filter(|_| wanted) else {
                 continue;
@@ -511,7 +637,11 @@ impl Store {
             None => self.rows[m.0 as usize].map_or(String::new(), |r| self.row_name(r).into()),
         };
         match (q.view, q.sort) {
-            (View::History, _) => all.sort_by_key(|m| std::cmp::Reverse(m.2.watched)),
+            // Two of the same second come in any order, but always the same.
+            (View::History, _) => all.sort_by(|a, b| {
+                let key = |m: &Mark| (m.key.source, std::cmp::Reverse(m.key.key.clone()));
+                (b.2.watched.cmp(&a.2.watched)).then_with(|| key(a.2).cmp(&key(b.2)))
+            }),
             (_, Sort::Provider) => all.sort_by_key(|m| (m.2.favorite, m.1)),
             (_, Sort::Up) => all.sort_by_cached_key(name),
             (_, Sort::Down) => all.sort_by_cached_key(|m| std::cmp::Reverse(name(m))),
@@ -549,6 +679,10 @@ impl Store {
             Id::Marked(_) | Id::Shown(_) => Some(MOVIE),
             Id::Group(_) | Id::Season(_) => None,
         }
+    }
+
+    pub fn is_from(&self, id: Id, source: u32) -> bool {
+        matches!(id, Id::Row(row) if self.at(row).0.source == source)
     }
 
     /// Whether it opens a list of episodes instead of playing.
@@ -675,7 +809,7 @@ impl Store {
     fn mark_index(&mut self, item: &Item) -> usize {
         if let Some(i) = self.state.marks.iter().position(|m| m.key == item.key) {
             if item.episode.is_some() && self.state.marks[i].episode != item.episode {
-                self.state.marks[i].episode = item.episode.clone();
+                self.state.marks.edit(i).episode = item.episode.clone();
             }
             return i;
         }
@@ -699,10 +833,10 @@ impl Store {
     /// Lets `change` change what is remembered of `item`.
     fn change(&mut self, item: &Item, change: impl FnOnce(&mut Mark)) {
         let i = self.mark_index(item);
-        change(&mut self.state.marks[i]);
+        change(self.state.marks.edit(i));
         self.show_flags(i);
         self.shared = true;
-        self.touch();
+        self.version += 1;
     }
 
     fn show_flags(&mut self, mark: usize) {
@@ -783,7 +917,7 @@ impl Store {
         match what {
             Target::Entry(item) => {
                 let i = self.mark_index(&item);
-                change(&mut self.state.marks[i]);
+                change(self.state.marks.edit(i));
             }
             Target::Group(g) => {
                 let i = self.group_mark(g);
@@ -795,7 +929,7 @@ impl Store {
     /// Puts it last among the favorites.
     pub fn append_favorite(&mut self, what: Target) {
         let marks = match what {
-            Target::Group(_) => &self.state.groups,
+            Target::Group(_) => &self.state.groups[..],
             Target::Entry(_) => &self.state.marks,
         };
         let last = marks.iter().map(|m| m.favorite).max().unwrap_or(0);
@@ -819,10 +953,19 @@ impl Store {
     }
 
     pub fn show_all_hidden(&mut self) {
-        let marks = self.state.marks.iter_mut().chain(&mut self.state.groups);
-        marks.for_each(|m| m.hidden = false);
+        self.edit_marks(|m| m.hidden, |m| m.hidden = false);
+        self.state.groups.iter_mut().for_each(|m| m.hidden = false);
         self.groups.iter_mut().for_each(|g| g.hidden = false);
         self.show_marks();
+    }
+
+    /// Changes the marks that are `wanted`.
+    fn edit_marks(&mut self, wanted: impl Fn(&Mark) -> bool, change: impl Fn(&mut Mark)) {
+        for i in 0..self.state.marks.len() {
+            if wanted(&self.state.marks[i]) {
+                change(self.state.marks.edit(i));
+            }
+        }
     }
 
     /// Has two favorites change places.
@@ -842,8 +985,8 @@ impl Store {
         };
         let groups = matches!(a, Id::Group(_));
         let marks = match groups {
-            true => &mut self.state.groups,
-            false => &mut self.state.marks,
+            true => &self.state.groups[..],
+            false => &self.state.marks,
         };
         // Count them anew, so that no two have the same place.
         let mut order: Vec<usize> = (0..marks.len())
@@ -855,8 +998,12 @@ impl Store {
             return;
         };
         order.swap(x, y);
-        for (place, i) in order.into_iter().enumerate() {
-            marks[i].favorite = place as i64 + 1;
+        for (place, i) in (1..).zip(order) {
+            if groups {
+                self.state.groups[i].favorite = place;
+            } else if self.state.marks[i].favorite != place {
+                self.state.marks.edit(i).favorite = place;
+            }
         }
         self.show_marks();
     }
@@ -883,7 +1030,7 @@ impl Store {
             b.watched.cmp(&a.watched).then_with(|| tie(a, b))
         });
         for i in recent.into_iter().skip(HISTORY) {
-            marks[i].watched = None;
+            marks.edit(i).watched = None;
         }
     }
 
@@ -892,7 +1039,7 @@ impl Store {
     }
 
     pub fn clear_history(&mut self) {
-        self.state.marks.iter_mut().for_each(unwatch);
+        self.edit_marks(|m| m.watched.is_some(), unwatch);
         self.shared = true;
         self.touch();
     }
@@ -1064,55 +1211,6 @@ impl Store {
             preferred,
         )
     }
-
-    pub fn choose_feed(&mut self, key: &Key, what: Choice) -> Result<()> {
-        if let Choice::With(to) = &what {
-            if to == key {
-                bail!("A feed cannot link to itself");
-            }
-            let mut next = Some(to);
-            while let Some(to) = next {
-                next = match self.override_of(to, false) {
-                    Some(Choice::With(to)) => Some(to),
-                    _ => None,
-                };
-                if next == Some(key) {
-                    bail!("Alternate links contain a cycle");
-                }
-            }
-        }
-        if what == Choice::Preferred {
-            // One of the feeds is preferred, not several.
-            if let Some(item) = self.find(key) {
-                let feeds = self.feeds(&item).0;
-                let others: Vec<Key> = feeds
-                    .iter()
-                    .filter_map(|id| Some(self.item(*id)?.key))
-                    .collect();
-                self.state.overrides.retain(|o| {
-                    o.what != Choice::Preferred || !(others.contains(&o.key) || o.key == *key)
-                });
-            }
-        } else {
-            let other = |o: &Override| o.key != *key || o.what == Choice::Preferred;
-            self.state.overrides.retain(other);
-        }
-        self.state.overrides.push(Override {
-            key: key.clone(),
-            what,
-        });
-        self.touch();
-        Ok(())
-    }
-
-    pub fn has_choices(&self, key: &Key) -> bool {
-        self.state.overrides.iter().any(|o| o.key == *key)
-    }
-
-    pub fn reset_feed(&mut self, key: &Key) {
-        self.state.overrides.retain(|o| o.key != *key);
-        self.touch();
-    }
 }
 
 /// Sources and what they bring.
@@ -1128,9 +1226,11 @@ impl Store {
     }
 
     pub fn remove_source(&mut self, id: u32) {
+        self.save();
+        self.gone.push(id);
         let state = &mut self.state;
         state.sources.retain(|s| s.id != id);
-        state.marks.retain(|m| m.key.source != id);
+        state.marks.remove(id);
         state.groups.retain(|m| m.key.source != id);
         state.overrides.retain(|o| o.key.source != id);
         state.sync.unmatched = None;
@@ -1169,10 +1269,7 @@ impl Store {
             for (kind, file) in new.files.iter().enumerate() {
                 let path = Part::path(&self.folder, source.id, kind as u8);
                 match file {
-                    Some(file) if std::fs::rename(file, &path).is_ok() => {
-                        source.marks[kind] = new.marks[kind];
-                        changed = true;
-                    }
+                    Some(file) => changed |= std::fs::rename(file, &path).is_ok(),
                     None if !source.imports[kind] => {
                         changed |= std::fs::remove_file(&path).is_ok();
                     }
@@ -1184,6 +1281,7 @@ impl Store {
         self.state.sync.unmatched = None;
         self.touch();
         if changed {
+            self.moved = true;
             self.load();
         }
         true
@@ -1207,21 +1305,17 @@ impl Store {
             &serde_json::to_vec(show)?,
         )?;
         // Marks have copies.
-        for mark in self
-            .state
-            .marks
-            .iter_mut()
-            .filter(|m| m.key.source == show.source)
-        {
-            if let Some(old) = &mark.episode
+        for i in 0..self.state.marks.len() {
+            let mark = &self.state.marks[i];
+            if mark.key.source == show.source
+                && let Some(old) = &mark.episode
                 && let Some(new) = show
                     .episodes
                     .iter()
                     .find(|e| (e.series, e.id) == (old.series, old.id))
                 && new != old
             {
-                mark.episode = Some(new.clone());
-                self.changed = true;
+                self.state.marks.edit(i).episode = Some(new.clone());
             }
         }
         self.state.sync.unmatched = None;
@@ -1264,6 +1358,15 @@ impl Store {
     /// Whether the mark's entry is in the library now.
     pub fn is_here(&self, mark: usize) -> bool {
         self.rows.get(mark).is_some_and(Option::is_some)
+    }
+}
+
+/// Has the interface know when something could not be saved.
+fn tell(done: Result<()>) {
+    if let Err(e) = done {
+        let damaged = save::is_damage(&e);
+        let why = format!("Could not save: {e:#}");
+        jobs::reply(move |app: &mut crate::app::App| app.not_saved(why, damaged));
     }
 }
 
@@ -1329,25 +1432,21 @@ pub fn has_words(name: &str, words: &[&[u8]]) -> bool {
         .all(|w| memchr::memmem::find(name.as_bytes(), w).is_some())
 }
 
-/// Several lists as one, each of them in the order of `key`.
-fn merge<'a, K: Ord>(
-    lists: &'a [(&'a Part, Vec<u32>)],
-    key: impl Fn(&'a Part, u32) -> K,
-) -> Vec<Id> {
+/// Several lists as one, by the places in the provider's lists.
+fn merge(lists: &[(&Part, Vec<u32>)]) -> Vec<Id> {
     let mut all = Vec::with_capacity(lists.iter().map(|l| l.1.len()).sum());
-    let mut heads: Vec<_> = lists
-        .iter()
-        .map(|(part, rows)| (rows.first().map(|r| key(part, *r)), 0usize))
-        .collect();
+    let place = |list: usize, i: usize| {
+        let (part, rows) = &lists[list];
+        rows.get(i).map(|r| part.place(*r as usize))
+    };
+    let mut heads: Vec<_> = (0..lists.len()).map(|l| (place(l, 0), 0)).collect();
     while let Some(next) = (0..heads.len())
         .filter(|i| heads[*i].0.is_some())
-        .min_by(|a, b| heads[*a].0.cmp(&heads[*b].0))
+        .min_by_key(|i| heads[*i].0)
     {
-        let (part, rows) = &lists[next];
-        let head = &mut heads[next];
-        all.push(Id::Row(part.base + rows[head.1]));
-        head.1 += 1;
-        head.0 = rows.get(head.1).map(|r| key(part, *r));
+        let i = heads[next].1;
+        all.push(Id::Row(lists[next].0.base + lists[next].1[i]));
+        heads[next] = (place(next, i + 1), i + 1);
     }
     all
 }

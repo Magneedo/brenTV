@@ -22,6 +22,9 @@ pub enum Look {
     Text,
     Address,
     Secret,
+    Number,
+    /// Digits that nobody else should see.
+    Code,
 }
 
 /// How a dialog was left: without a button or option if it was closed.
@@ -132,6 +135,9 @@ impl Dialog {
         let mut c = Column::new(r);
         c.y += ui.title(c.rest(), &self.title) + 16.0;
         let mut options = 0;
+        let fields = self.parts.iter().enumerate();
+        let fields = fields.filter(|p| matches!(p.1, Part::Field(..)));
+        let fields: Vec<usize> = fields.map(|p| p.0).collect();
         for (i, part) in self.parts.iter_mut().enumerate() {
             let id = ui.id(("part", i));
             match part {
@@ -183,13 +189,20 @@ impl Dialog {
                     c.y += 4.0;
                     let look = FieldLook {
                         label,
-                        secret: *look == Look::Secret,
-                        address: *look != Look::Text,
+                        secret: matches!(look, Look::Secret | Look::Code),
+                        keys: match look {
+                            Look::Text => Keys::Text,
+                            Look::Number | Look::Code => Keys::Numbers,
+                            _ => Keys::Address,
+                        },
                         ..Default::default()
                     };
                     let place = c.take(52.0);
                     if ui.field(id, place, field, look) == Some(Typed::Submitted) {
-                        button = Some(self.buttons.len() - 1);
+                        match fields.iter().find(|f| **f > i) {
+                            Some(next) => ui.focus_on(ui.id(("part", *next))),
+                            None => button = Some(self.buttons.len() - 1),
+                        }
                     }
                     c.y += 14.0;
                 }
@@ -304,7 +317,7 @@ impl App {
 pub fn shortcuts() -> Dialog {
     let lists = [
         ("/", "Search"),
-        ("1–8", "Pages in the visible bottom-bar order"),
+        ("1–7", "Pages in the visible bottom-bar order"),
         ("Home / End", "Top / bottom of the list"),
         ("Enter", "Play or open"),
         ("F, hold Enter", "Add to or remove from favorites"),

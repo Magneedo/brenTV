@@ -26,6 +26,9 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, backend::Backend, delegate_noop,
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -39,6 +42,9 @@ pub struct Surface {
     compositor: WlCompositor,
     subcompositor: Option<WlSubcompositor>,
     viewporter: Option<WpViewporter>,
+    inhibit: Option<ZwpIdleInhibitManagerV1>,
+    /// While it is there, the screen stays on.
+    awake: Option<ZwpIdleInhibitorV1>,
     surface: WlSurface,
     /// The one shown last, and the one before.
     buffers: [Option<Buffer>; 2],
@@ -146,6 +152,8 @@ impl Surface {
             compositor: globals.bind(&own, 1..=4, ())?,
             subcompositor: globals.bind(&own, 1..=1, ()).ok(),
             viewporter: globals.bind(&own, 1..=1, ()).ok(),
+            inhibit: globals.bind(&own, 1..=1, ()).ok(),
+            awake: None,
             surface: WlSurface::from_id(&connection, id)?,
             connection,
             queue,
@@ -210,6 +218,20 @@ impl Surface {
         let _ = self.queue.dispatch_pending(&mut Events);
         for b in &mut self.buffers {
             b.take_if(|b| b.free.load(SeqCst));
+        }
+        let _ = self.queue.flush();
+    }
+
+    /// Keeps the screen from going dark or being locked, or lets it again.
+    pub fn stay_awake(&mut self, on: bool) {
+        if on == self.awake.is_some() {
+            return;
+        }
+        let own = self.queue.handle();
+        let new = self.inhibit.as_ref().filter(|_| on);
+        let new = new.map(|i| i.create_inhibitor(&self.surface, &own, ()));
+        if let Some(old) = std::mem::replace(&mut self.awake, new) {
+            old.destroy();
         }
         let _ = self.queue.flush();
     }
@@ -313,4 +335,6 @@ delegate_noop!(Events: WlSubsurface);
 delegate_noop!(Events: WlRegion);
 delegate_noop!(Events: ignore WlSurface);
 delegate_noop!(Events: WpViewporter);
+delegate_noop!(Events: ZwpIdleInhibitManagerV1);
+delegate_noop!(Events: ZwpIdleInhibitorV1);
 delegate_noop!(Events: WpViewport);

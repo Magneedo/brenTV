@@ -183,7 +183,7 @@ impl Setup {
                 label,
                 icon: Some(icon),
                 secret: i == 3,
-                address: i > 0,
+                keys: if i > 0 { Keys::Address } else { Keys::Text },
                 ..Default::default()
             };
             let typed = ui.field(id, c.take(56.0), &mut self.fields[i], look);
@@ -229,6 +229,7 @@ fn ask_imports(app: &mut App) {
         if !source.url.contains("://") {
             source.url.insert_str(0, "http://");
         }
+        source.url = address::typed(&source.url);
         if source.kind == SourceKind::Link {
             return save(app, source);
         }
@@ -285,9 +286,6 @@ fn ask_import(app: &mut App, id: u32, kind: SourceKind) {
             (Some(2), _) => {
                 page.busy = true;
                 app.refresh(vec![id], move |app, results| imported(app, id, results));
-                if !app.refreshing {
-                    imported(app, id, vec![]);
-                }
             }
             _ => {
                 page.saved = None;
@@ -328,6 +326,8 @@ impl Page for Setup {
         let mut foot = r.cut_bottom(96.0).inset(24.0, 24.0);
         if self.busy {
             ui.busy(r);
+            // The field has the focus again if this fails.
+            self.begun = false;
             return ui.unfocus();
         }
         let label = match self.step {
@@ -439,7 +439,7 @@ impl Page for Filters {
                 "Enable a media type in the source settings first.",
             );
         };
-        r.cut_bottom(ui.insets[2]);
+        r.cut_bottom(ui.insets[2].max(ui.keyboard));
         let mut c = Column::new(middle(r.inset(16.0, 0.0), 900.0));
         let tabs: Vec<(char, &str)> = self
             .kinds
@@ -472,7 +472,9 @@ impl Page for Filters {
             icon: Some(icons::SEARCH),
             ..Default::default()
         };
-        ui.field(ui.id("query"), c.take(52.0), &mut self.field, look);
+        if ui.field(ui.id("query"), c.take(52.0), &mut self.field, look) == Some(Typed::Submitted) {
+            ui.unfocus();
+        }
         c.y += 10.0;
         let rule = &mut self.rules[kind];
         let modes = [('\0', "Exclude selected"), ('\0', "Only import selected")];

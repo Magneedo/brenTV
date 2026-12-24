@@ -165,12 +165,13 @@ pub struct Playing {
     pub request: u64,
     entry: Option<i64>,
     pub loaded: bool,
-    /// Nothing is tried any more.
+    /// Nothing is tried any more, or a video is at its end.
     pub over: bool,
     retries: u32,
     /// Seconds it played since it was loaded.
     forward: f64,
     pub time: Option<f64>,
+    length: Option<f64>,
     pub saved: f64,
     pub title: String,
 }
@@ -191,6 +192,7 @@ impl Playing {
             retries: 0,
             forward: 0.0,
             time: None,
+            length: None,
             saved: 0.0,
             title: String::new(),
         }
@@ -223,6 +225,8 @@ pub struct Player {
     probed: bool,
     /// The player inside: what it says of itself, and what we say.
     pub seen: HashMap<String, Value>,
+    /// The sound and the subtitles that are chosen: "auto", "no" or a number.
+    pub tracks: Vec<String>,
     pub facts: Vec<String>,
     pub notice: String,
     pub shows: bool,
@@ -236,6 +240,11 @@ pub struct Player {
 impl Player {
     pub fn is_inside(&self) -> bool {
         self.mpv.as_ref().is_some_and(|m| m.own.is_none())
+    }
+
+    /// Paused, or at the end.
+    pub fn is_paused(&self) -> bool {
+        self.flag("pause") || self.on.as_ref().is_some_and(|on| on.over)
     }
 
     pub fn is_open(&self) -> bool {
@@ -279,14 +288,12 @@ const INFO: [&str; 7] = [
     "hwdec-current",
 ];
 /// What the player inside tells whenever it changes.
-const WATCHED: [&str; 11] = [
+const WATCHED: [&str; 9] = [
     "pause",
     "duration",
     "paused-for-cache",
     "volume",
     "track-list",
-    "aid",
-    "sid",
     "dwidth",
     "dheight",
     "cache-secs",
@@ -312,14 +319,10 @@ impl App {
     fn choose(&mut self, listed: Item, mut among: Among, inside: bool, keys: bool) {
         self.player.waiting = None;
         among.renew(&self.store);
-        if let Some(on) = &mut self.player.on
+        if keys
+            && let Some(on) = &mut self.player.on
             && same(&on.listed, &listed)
             && !on.over
-            && self
-                .player
-                .mpv
-                .as_ref()
-                .is_some_and(|m| m.own.is_none() == inside)
         {
             on.among = among;
             return self.notice(listed.name, 3.0);
@@ -362,7 +365,8 @@ impl App {
 
     fn begin(&mut self, item: Item, listed: Item, among: Among, inside: bool, keys: bool) {
         self.keep_position();
-        self.player_let_go(false);
+        let on = self.player.on.as_ref();
+        self.player_let_go(on.is_some_and(|on| same(&on.listed, &listed)));
         let s = self.store.state.settings.clone();
         let live = item.is_live();
         let started = mpv::arguments(&s, live).map(|mut all| {
@@ -428,7 +432,10 @@ impl App {
         let (mut own, mut waits) = (None, None);
         if inside {
             link.watch(&WATCHED);
-            waits = Some((mpv::options(s, live), theirs));
+            let mut options = mpv::options(s, live);
+            // Subtitles in another language are better than none.
+            options.insert(0, ("subs-fallback".into(), "yes".into()));
+            waits = Some((options, theirs));
         } else {
             own = Some(mpv::start(s, live, &mut link, theirs)?);
         }
@@ -457,6 +464,7 @@ impl App {
         let Player {
             run,
             seen,
+            tracks,
             facts,
             shows,
             probed,
@@ -466,7 +474,7 @@ impl App {
             ..
         } = &mut self.player;
         *run += 1;
-        (*seen, *facts) = Default::default();
+        (*seen, *tracks, *facts) = Default::default();
         (*shows, *probed, *full) = (false, false, false);
         digits.clear();
         notice.clear();
@@ -489,7 +497,12 @@ impl App {
         self.keep_position();
         self.player_let_go(false);
         if self.player.is_inside() {
-            self.close_mpv();
+            return self.close_mpv();
+        }
+        if self.player.on.as_ref().is_some_and(|on| is_local(&on.item)) {
+            // From here on only mpv knows where it was left.
+            let option = "file-local-options/save-position-on-quit";
+            self.player.set(option, true);
         }
     }
 
@@ -524,8 +537,6 @@ impl App {
         if player.is_inside() {
             // Its last picture stays when a video is over.
             player.set("keep-open", !live);
-            player.set("aid", "auto");
-            player.set("sid", "auto");
         } else {
             for option in mpv::record_button(live) {
                 player.send(json!(["change-list", "script-opts", "append", option]));
@@ -537,17 +548,19 @@ impl App {
         player.set("http-header-fields", origin.into_iter().collect::<Vec<_>>());
         player.set("force-media-title", title.clone());
         player.set("start", position.unwrap_or(0).to_string());
-        player.set("pause", false);
         let request = player.send(json!(["loadfile", item.url, "replace"]));
+        // Not before that: at the end of a video, mpv pauses again at once.
+        player.set("pause", false);
         player.facts.clear();
         if let Some(on) = &mut player.on {
             on.request = request;
             on.title = title;
             on.saved = position.unwrap_or(0) as f64;
-            (on.entry, on.time, on.forward) = (None, None, 0.0);
+            (on.entry, on.time, on.length, on.forward) = (None, None, None, 0.0);
             (on.loaded, on.over) = (false, false);
         }
         self.cancel("time");
+        self.cancel("retry");
         self.after("loading", 30_000, |app| app.broke());
     }
 
@@ -570,32 +583,49 @@ impl App {
                 }
             }
             Heard::Loaded => self.player_loaded(),
+            // It tells already where it goes.
+            Heard::Seek => self.poll_player(),
             Heard::Ended(entry, itself) => {
                 let current = |on: &&mut Playing| on.entry.is_some() && on.entry == entry;
                 let Some(on) = on.as_mut().filter(current) else {
                     return;
                 };
-                let whole = itself && on.loaded && !on.item.is_live();
                 on.entry = None;
-                if whole && !self.player.is_inside() {
-                    self.play_ended();
-                } else {
-                    self.keep_position();
-                    if itself {
-                        self.broke();
-                    }
+                match itself {
+                    true => self.stopped(),
+                    false => self.keep_position(),
                 }
             }
         }
     }
 
+    /// The stream ended by itself: that was the end of a video, or the
+    /// connection broke.
+    fn stopped(&mut self) {
+        let Some(on) = &self.player.on else { return };
+        let near = |(time, length): (f64, f64)| length - time < (length / 100.0).max(10.0);
+        let end =
+            is_local(&on.item) || on.time.is_some() && on.time.zip(on.length).is_none_or(near);
+        if on.loaded && !on.item.is_live() && end {
+            return self.play_ended();
+        }
+        self.keep_position();
+        self.broke();
+    }
+
     /// A video was watched to its end: the next time it starts over.
     pub(super) fn play_ended(&mut self) {
-        self.cancel("time");
-        if let Some(on) = &mut self.player.on {
+        if let Some(on) = self.player.on.as_mut().filter(|on| !on.over) {
+            on.over = true;
             let item = on.item.clone();
-            on.time = None;
             self.set_left(&item, 0);
+        }
+    }
+
+    pub fn play_or_pause(&mut self) {
+        match self.player.on.as_ref().is_some_and(|on| on.over) {
+            true => self.load(false),
+            false => _ = self.player.send(json!(["cycle", "pause"])),
         }
     }
 
@@ -629,6 +659,10 @@ impl App {
         let (item, first) = (on.item.clone(), on.feed == 0);
         self.cancel("loading");
         self.poll_player();
+        if self.player.is_inside() {
+            // mpv keeps them for a stream with the same tracks.
+            self.player.ask("tracks", &["options/aid", "options/sid"]);
+        }
         self.go_on_recording();
         let settings = &self.store.state.settings;
         let wanted = settings.find_qualities && first && item.is_live() && !item.key.key.is_empty();
@@ -672,13 +706,15 @@ impl App {
 
     /// Asks where it is, as long as somebody needs to know.
     pub fn poll_player(&mut self) {
-        let Some(on) = self.player.on.as_ref().filter(|on| on.loaded) else {
+        let there = |on: &&Playing| on.loaded && on.entry.is_some();
+        let Some(on) = self.player.on.as_ref().filter(there) else {
             return;
         };
         if on.item.is_live() && on.forward >= 3.0 && !self.player.is_inside() {
             return;
         }
-        self.player.ask("time", &["time-pos", "eof-reached"]);
+        self.player
+            .ask("time", &["time-pos", "eof-reached", "duration"]);
         self.after("time", 1000, App::poll_player);
     }
 
@@ -691,18 +727,23 @@ impl App {
                 };
                 let Some(at) = at else { return };
                 let past = on.time.replace(at);
-                on.forward += past.map_or(0.0, |past| (at - past).clamp(0.0, 5.0));
-                if on.forward >= 3.0 {
-                    on.retries = 0;
-                }
                 if on.item.is_live() {
+                    on.forward += past.map_or(0.0, |past| (at - past).clamp(0.0, 5.0));
+                    if on.forward >= 3.0 {
+                        on.retries = 0;
+                    }
                     return;
                 }
-                if all[1] == "yes" {
-                    self.play_ended();
-                    self.poll_player();
-                } else if (at - on.saved).abs() >= 10.0 {
-                    self.keep_position();
+                on.length = all[2].parse().ok();
+                match all[1] == "yes" {
+                    true if on.over => {}
+                    true => self.stopped(),
+                    false => {
+                        on.over = false;
+                        if (at - on.saved).abs() >= 10.0 {
+                            self.keep_position();
+                        }
+                    }
                 }
             }
             "info" => {
@@ -710,6 +751,7 @@ impl App {
                 self.notice(text, if self.player.is_inside() { 5.0 } else { 3.0 });
             }
             "facts" => self.player.facts = all,
+            "tracks" => self.player.tracks = all,
             _ => {}
         }
     }
@@ -718,7 +760,10 @@ impl App {
         let Some(on) = &self.player.on else {
             return String::new();
         };
-        let mut parts = vec![on.feeds[on.feed].1.clone()];
+        let mut parts = vec![match self.player.is_inside() {
+            true => on.item.name.clone(),
+            false => on.feeds[on.feed].1.clone(),
+        }];
         if !all[0].is_empty() {
             parts.push(format!("{}×{}", all[0], all[1]));
         }
@@ -742,7 +787,7 @@ impl App {
         }
     }
 
-    /// The stream ended by itself or did not come.
+    /// The stream ended before its time or did not come.
     fn broke(&mut self) {
         self.cancel("loading");
         self.cancel("time");
@@ -750,7 +795,8 @@ impl App {
         let Some(on) = &mut self.player.on else {
             return;
         };
-        if !on.item.is_live() {
+        let live = on.item.is_live();
+        if !live && !on.loaded && on.retries == 0 {
             on.over = true;
             if inside {
                 return self.notice("Unable to open this stream.", 8.0);
@@ -770,6 +816,10 @@ impl App {
                 }
                 app.load(false);
             });
+        }
+        if !live {
+            on.over = true;
+            return self.notice("Connection lost. Play the video again to go on.", 8.0);
         }
         on.failed.push(on.feed);
         let next = (0..on.feeds.len()).find(|i| !on.failed.contains(i));
@@ -815,7 +865,6 @@ impl App {
             if chosen {
                 on.failed.clear();
             }
-            app.player_let_go(false);
             app.load(false);
             if chosen {
                 app.notice(label, 3.0);
@@ -854,7 +903,8 @@ impl App {
     }
 
     pub(super) fn keep_position(&mut self) {
-        let Some(on) = self.player.on.as_mut().filter(|on| !on.item.is_live()) else {
+        let video = |on: &&mut Playing| !on.item.is_live() && !on.over;
+        let Some(on) = self.player.on.as_mut().filter(video) else {
             return;
         };
         let Some(time) = on.time.filter(|t| *t >= 1.0 && (t - on.saved).abs() >= 1.0) else {
@@ -1083,17 +1133,16 @@ impl App {
         true
     }
 
-    /// The red dot in mpv's window while its channel is recorded.
+    /// The red dot in mpv's window while something is recorded.
     pub fn show_red(&mut self) {
         if !self.player.is_open() || self.player.is_inside() {
             return;
         }
-        let recorded = self
-            .player
-            .on
-            .as_ref()
-            .and_then(|on| self.recording_of(&on.item.key));
-        let red = recorded.map(|r| {
+        let shown = self.player.on.as_ref().map(|on| &on.item.key);
+        let all = self.store.state.recordings.iter();
+        let mut all = all.filter(|r| r.is_active());
+        let own = all.clone().find(|r| Some(&r.key) == shown);
+        let red = own.or(all.next()).map(|r| {
             let time = (now() - r.began.unwrap_or(now())).max(0);
             let count = self.recordings_running();
             let more = if count > 1 {
@@ -1142,12 +1191,13 @@ impl App {
         if let Some(id) = self.recording_of(&item.key).map(|r| r.id) {
             return self.stop_recording(id, |app| app.notice("Recording saved in DVR", 3.0));
         }
-        let programme = self
-            .playing_who(&item)
-            .and_then(|who| self.titles.now(who.0))
-            .map(|p| p.stop);
-        let stop = programme.filter(|t| *t > now()).unwrap_or(now() + 3600);
-        self.plan_recording(item.clone(), "Live TV".into(), now(), stop, move |app, plan| {
+        self.programme_end(&item.clone(), move |app, end| {
+            app.record_shown(item, end.unwrap_or(now() + 3600), sure);
+        });
+    }
+
+    fn record_shown(&mut self, item: Item, stop: i64, sure: Option<(Name, i64)>) {
+        self.plan_recording(item, "Live TV".into(), now(), stop, move |app, plan| {
             let Plan { recording, limit, conflicts } = plan;
             let source = recording.key.source;
             let used = app.connections(source, true);
@@ -1178,6 +1228,11 @@ impl App {
         self.player.is_inside()
     }
 
+    /// Somebody looks at it without touching anything.
+    pub fn is_watched(&self) -> bool {
+        self.player.is_inside() && !self.player.is_paused()
+    }
+
     /// Options and connection of a player to start in the window.
     pub fn new_video(&mut self) -> Option<(Vec<(String, String)>, OwnedFd)> {
         self.player.mpv.as_mut()?.inside.take()
@@ -1199,4 +1254,134 @@ pub struct Plan {
     pub recording: crate::state::Recording,
     pub limit: u32,
     pub conflicts: usize,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use super::*;
+
+    /// 24 seconds of silence.
+    fn film() -> Vec<u8> {
+        let size = 24 * 8000u32;
+        let mut all = b"RIFF".to_vec();
+        all.extend((36 + size).to_le_bytes());
+        all.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        all.extend([8000u32.to_le_bytes(); 2].as_flattened());
+        all.extend(b"\x01\0\x08\0data");
+        all.extend(size.to_le_bytes());
+        all.resize(44 + size as usize, 128);
+        all
+    }
+
+    /// Sends the film, but only half of it as long as `breaks`.
+    fn serve(breaks: Arc<AtomicBool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/film.wav", listener.local_addr().unwrap());
+        let film = Arc::new(film());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let (film, breaks) = (film.clone(), breaks.load(SeqCst));
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let n = socket.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                    let from = request.split_once("range: bytes=").map_or("0", |r| r.1);
+                    let from: usize = from.split('-').next().unwrap().parse().unwrap();
+                    let (last, size) = (film.len() - 1, film.len());
+                    let head = format!(
+                        "HTTP/1.1 206 X\r\nContent-Range: bytes {from}-{last}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        size - from,
+                    );
+                    let end = if breaks { size / 2 } else { size };
+                    let _ = socket.write_all(head.as_bytes());
+                    let _ = socket.write_all(&film[from.min(end)..end]);
+                });
+            }
+        });
+        address
+    }
+
+    fn until(app: &mut App, what: &str, done: impl Fn(&Playing) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !app.player.on.as_ref().is_some_and(&done) {
+            assert!(Instant::now() < end, "{what}");
+            jobs::replies().into_iter().for_each(|reply| reply(app));
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// With the real mpv, if there is one: as a window of its own, and with
+    /// what the player inside is told.
+    #[test]
+    fn films_end_and_connections_break() {
+        if Command::new("mpv").arg("--version").output().is_err() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("brentv-films-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = App::new(&folder);
+        let quiet = "--no-config --vo=null --ao=null --speed=6";
+        app.store.state.settings.mpv_options = quiet.into();
+        jobs::begin();
+        let breaks = Arc::new(AtomicBool::new(true));
+        let url = serve(breaks.clone());
+        for inside in [false, true] {
+            let item = Item {
+                key: Name {
+                    source: 1,
+                    key: format!("1:{}", inside as u8),
+                },
+                kind: MOVIE,
+                url: url.clone(),
+                ..Default::default()
+            };
+            breaks.store(true, SeqCst);
+            let among = Among::Items(Arc::new(vec![item.clone()]));
+            app.choose(item.clone(), among.clone(), inside, false);
+            let mut own = None;
+            if let Some((options, link)) = app.new_video() {
+                let fd = link.as_raw_fd();
+                unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+                let options = options.iter().map(|(k, v)| format!("--{k}={v}"));
+                let mut mpv = Command::new("mpv");
+                mpv.args(quiet.split(' ')).args(options);
+                mpv.args(["--idle=yes", &format!("--input-ipc-client=fd://{fd}")]);
+                own = Some(mpv.stdout(std::process::Stdio::null()).spawn().unwrap());
+            }
+            until(&mut app, "it plays", |on| on.time.is_some_and(|t| t > 1.0));
+            until(&mut app, "it breaks", |on| on.retries == 1);
+            let left = app.store.position(&item.key).unwrap();
+            assert!((5..=12).contains(&left), "left at {left}");
+            breaks.store(false, SeqCst);
+            until(&mut app, "it goes on", |on| on.time.is_some());
+            let time = app.player.on.as_ref().unwrap().time.unwrap();
+            assert!(time >= left as f64 - 1.0, "goes on at {time}");
+            until(&mut app, "it ends", |on| on.over);
+            assert_eq!(app.store.position(&item.key), Some(0));
+            // Nothing more happens by itself.
+            let version = app.store.version;
+            let end = Instant::now() + Duration::from_millis(1100);
+            until(&mut app, "it rests", |_| Instant::now() > end);
+            assert_eq!(app.store.version, version);
+            match inside {
+                true => app.play_or_pause(),
+                false => app.choose(item, among, false, false),
+            }
+            until(&mut app, "it starts over", |on| {
+                on.time.is_some_and(|t| t < 9.0)
+            });
+            app.stop_player();
+            if let Some(mut own) = own {
+                own.wait().unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

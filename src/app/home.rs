@@ -8,7 +8,7 @@ use super::timeline::Timeline;
 use super::*;
 use crate::kind::{LIVE, MOVIE, SERIES};
 use crate::refresh;
-use crate::state::{Key as Name, NO_SEASON, Sort};
+use crate::state::{Episode, Key as Name, NO_SEASON, Sort};
 use crate::store::{Id as Entry, Query, Show, View, has_words, season_name};
 use crate::util::now;
 
@@ -35,6 +35,8 @@ struct Series {
 pub struct List {
     place: Place,
     inside: Inside,
+    /// It was opened from a category.
+    in_group: bool,
     /// Chosen in TV mode.
     pub(super) kinds: Option<[bool; 3]>,
     field: Field,
@@ -80,11 +82,15 @@ impl List {
         List {
             place,
             inside: Inside::Nothing,
+            in_group: false,
             kinds: None,
             field: Field::default(),
             text: String::new(),
             words: false,
-            sort: app.store.state.settings.sort,
+            sort: match place {
+                Place::Favorites => Sort::Provider,
+                _ => app.store.state.settings.sort,
+            },
             only: (place == Place::Favorites).then_some(LIVE),
             asked: None,
             found: Arc::default(),
@@ -97,6 +103,17 @@ impl List {
         let name = app.store.group_key(group);
         List {
             inside: Inside::Group(name),
+            in_group: true,
+            ..List::new(app, Place::All)
+        }
+    }
+
+    /// The seasons of a series, or the episodes of one.
+    fn within(app: &App, inside: Inside, in_group: bool) -> List {
+        List {
+            inside,
+            in_group,
+            sort: Sort::Provider,
             ..List::new(app, Place::All)
         }
     }
@@ -168,10 +185,14 @@ impl List {
                 seasons.map(|s| Entry::Season(s.0 as u32)).collect()
             }
             Inside::Season(show, season) => {
+                let marks = app.store.state.marks.iter();
+                let marks = marks.filter(|m| m.hidden && m.key.source == show.source);
+                let hidden: Vec<_> = marks.filter_map(|m| m.episode.as_ref()).collect();
+                let hidden =
+                    |e: &Episode| hidden.iter().any(|h| (h.series, h.id) == (e.series, e.id));
+                let fits = |e: &Episode| e.season == *season && has_words(&e.name, &words);
                 let episodes = show.episodes.iter().enumerate();
-                let fits =
-                    |e: &crate::state::Episode| e.season == *season && has_words(&e.name, &words);
-                let mut all: Vec<_> = episodes.filter(|e| fits(e.1)).collect();
+                let mut all: Vec<_> = episodes.filter(|e| fits(e.1) && !hidden(e.1)).collect();
                 all.sort_by(|a, b| (a.1.number, &a.1.name).cmp(&(b.1.number, &b.1.name)));
                 all.into_iter().map(|e| Entry::Shown(e.0 as u32)).collect()
             }
@@ -302,7 +323,7 @@ impl List {
                     self.words = !self.words;
                     self.again(ui);
                 }
-                Some(2) => self.open_guide(app, None),
+                Some(2) => self.open_guide(app),
                 Some(3) => clear_history(app),
                 _ => {}
             }
@@ -315,7 +336,7 @@ impl List {
             clear_history(app);
         }
         if LINUX && guide && button(ui, icons::VIEW_TIMELINE, "Program guide") {
-            self.open_guide(app, None);
+            self.open_guide(app);
         }
     }
 
@@ -334,16 +355,12 @@ impl List {
         );
     }
 
-    fn open_guide(&mut self, app: &mut App, channel: Option<Item>) {
+    fn open_guide(&mut self, app: &mut App) {
         let group = match &self.inside {
             Inside::Group(group) => Some(group.clone()),
             _ => None,
         };
-        app.open(Timeline::new(
-            group,
-            self.is_root(Place::Favorites),
-            channel,
-        ));
+        app.open(Timeline::new(group, self.is_root(Place::Favorites), None));
         app.tip("recording", |_| {});
     }
 
@@ -451,7 +468,7 @@ impl List {
     fn tile(&mut self, app: &mut App, ui: &mut Ui, r: Rect, i: usize, entry: Entry) {
         let id = ui.id(("tile", i));
         let tap = ui.sense(id, r, TAP | FOCUS | LONG);
-        let here = LINUX && ui.focused() == Some(id) && ui.is_top();
+        let here = tap.focused || LINUX && ui.focused() == Some(id) && ui.is_top();
         if ui.focused() == Some(id) {
             self.chosen = i;
         }
@@ -537,9 +554,11 @@ impl List {
                 ui.say(r, &long);
             }
         }
-        if aside && !is_season {
+        if aside {
             let at = ui.pointer.unwrap_or((r.x, r.y));
             menu = Some(rect(at.0, at.1, 0.0, 0.0));
+        } else if here && ui.pressed(Key::Menu) {
+            menu = Some(r);
         }
         if let Some(at) = menu {
             self.show_menu(app, ui, at, i, entry);
@@ -578,7 +597,7 @@ impl List {
                 self.is_root(Place::Favorites) && self.sort == Sort::Provider
             }
             Choice::Record => LINUX && live,
-            Choice::Download => playable && !live,
+            Choice::Download => playable && !live || matches!(entry, Entry::Season(_)),
             Choice::Guide => live && settings.guide && settings.full_guide,
             Choice::Forget => self.place == Place::History,
         };
@@ -593,6 +612,7 @@ impl List {
             Choice::Earlier => "Move earlier (Ctrl+↑)",
             Choice::Later => "Move later (Ctrl+↓)",
             Choice::Record => "Record now (R)",
+            Choice::Download if matches!(entry, Entry::Season(_)) => "Download season",
             Choice::Download => "Download video",
             Choice::Guide => "Program guide (G)",
             Choice::Hide => "Hide (H)",
@@ -606,11 +626,20 @@ impl List {
             },
             value: CHOICES.iter().position(|own| *own == c).unwrap_or(0),
         };
-        let items = self.choices(app, entry).into_iter().map(item).collect();
+        // The row may have cut the name.
+        let mut items = vec![MenuItem {
+            icon: '\0',
+            label: self.name(app, entry),
+            value: HEAD,
+        }];
+        items.extend(self.choices(app, entry).into_iter().map(item));
         ui.menu(ui.id(("menu", i)), at, items, None);
     }
 
     fn tile_keys(&mut self, app: &mut App, ui: &mut Ui, i: usize, entry: Entry) {
+        if ui.repeat {
+            return;
+        }
         let choices = self.choices(app, entry);
         let mut pressed = None;
         if app.store.state.settings.shortcuts {
@@ -692,7 +721,10 @@ impl List {
                     app.say_for("Removed from history", 0.8);
                 }
             }
-            Choice::Guide => self.open_guide(app, item),
+            Choice::Guide => {
+                app.open(Timeline::new(None, false, item));
+                app.tip("recording", |_| {});
+            }
             Choice::Record => {
                 if let Some(item) = item {
                     app.toggle_record(item);
@@ -736,15 +768,12 @@ impl List {
             ) => {
                 if let Some(season) = season(show, i) {
                     let inside = Inside::Season(show.clone(), season);
-                    app.open(List {
-                        inside,
-                        ..List::new(app, Place::All)
-                    });
+                    app.open(List::within(app, inside, self.in_group));
                 }
             }
             _ if app.store.is_series(entry) => {
                 if let Some(item) = self.item(app, entry) {
-                    open_series(app, item);
+                    open_series(app, item, self.in_group);
                 }
             }
             _ => {
@@ -775,7 +804,7 @@ fn series_number(name: &Name) -> Option<i64> {
 
 /// Opens a series, with the episodes known from last time if the provider's
 /// lists are not newer.
-fn open_series(app: &mut App, item: Item) {
+fn open_series(app: &mut App, item: Item, in_group: bool) {
     let show = series_number(&item.key).and_then(|n| app.store.show(item.key.source, n));
     let mut series = Series {
         name: item.key,
@@ -791,10 +820,7 @@ fn open_series(app: &mut App, item: Item) {
         Some(show) if show.fetched >= updated => series.show = Some(Arc::new(show)),
         old => fetch_series(app, &series, old),
     }
-    app.open(List {
-        inside: Inside::Series(series),
-        ..List::new(app, Place::All)
-    });
+    app.open(List::within(app, Inside::Series(series), in_group));
 }
 
 fn fetch_series(app: &App, series: &Series, old: Option<Show>) {
@@ -872,9 +898,9 @@ fn clear_history(app: &mut App) {
 
 impl Page for List {
     fn place(&self) -> Option<Place> {
-        Some(match self.inside {
-            Inside::Group(_) => Place::Categories,
-            _ => self.place,
+        Some(match self.in_group {
+            true => Place::Categories,
+            false => self.place,
         })
     }
 

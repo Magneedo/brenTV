@@ -269,7 +269,7 @@ fn snapshot(store: &Store, code: &Code) -> Shared {
             twice.and_modify(|e| *e = None).or_insert(Some(e));
         }
     };
-    for mark in &store.state.marks {
+    for mark in store.state.marks.iter() {
         let shared = mark.favorite > 0
             || mark.position.is_some_and(|p| p > 0)
             || [

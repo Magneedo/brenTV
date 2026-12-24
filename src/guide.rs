@@ -2,6 +2,7 @@
 //! playlists. Asked for when it is shown, and kept in memory only.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -307,11 +308,15 @@ fn load(source: &Source) -> Result<Vec<u8>> {
             Some(path) => decode(path),
             None => place.into(),
         };
-        let size = std::fs::metadata(&path)?.len();
-        if size > LIMIT {
-            bail!("The guide is too large");
+        let about = std::fs::metadata(&path)?;
+        if !about.is_file() || about.len() > LIMIT {
+            bail!("The guide is too large or no file");
         }
-        std::fs::read(path)?
+        let mut body = vec![];
+        std::fs::File::open(path)?
+            .take(LIMIT)
+            .read_to_end(&mut body)?;
+        body
     };
     match body.starts_with(&[0x1f, 0x8b]) {
         true => crate::gzip::unpack(&body, LIMIT as usize),

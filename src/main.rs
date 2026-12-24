@@ -5,7 +5,9 @@ mod speak;
 mod surface;
 mod video;
 
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::Permissions;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -493,6 +495,7 @@ impl ApplicationHandler<News> for Program {
         }
         if open.rest != Rest::New {
             open.show_video();
+            open.surface.stay_awake(open.shell.app.is_watched());
         }
         let mut next = open.shell.next();
         if let Rest::Painted(at) = open.rest {
@@ -508,28 +511,43 @@ impl ApplicationHandler<News> for Program {
     }
 }
 
+/// Asks a running brenTV to show its window. One that is about to end does
+/// not answer.
+fn raise(path: &Path) -> bool {
+    let answer = || {
+        let mut other = UnixStream::connect(path)?;
+        other.set_read_timeout(Some(Duration::from_secs(2)))?;
+        other.read_exact(&mut [0])
+    };
+    answer().is_ok()
+}
+
 /// Makes sure that only one program uses the folder: a later one asks it to
 /// show its window, and ends.
 fn single(folder: &Path) -> Result<Option<UnixListener>> {
     use std::os::fd::IntoRawFd;
     let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let path = run.map(|run| run.join(format!("{APP}.sock")));
-    if path
-        .as_ref()
-        .is_some_and(|p| UnixStream::connect(p).is_ok())
-    {
+    if path.as_ref().is_some_and(|p| raise(p)) {
         std::process::exit(0);
     }
     let failed = || format!("cannot open the library in {}", folder.display());
+    std::fs::create_dir_all(folder).with_context(failed)?;
     // Lists hold addresses with a login in them.
-    let mut private = std::fs::DirBuilder::new();
-    private.recursive(true).mode(0o700);
-    private.create(folder).with_context(failed)?;
+    let _ = std::fs::set_permissions(folder, Permissions::from_mode(0o700));
     let lock = std::fs::File::create(folder.join("lock"))
         .with_context(failed)?
         .into_raw_fd();
-    if unsafe { libc::flock(lock, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!("{} is in use by another brenTV", folder.display());
+    // One that was just closed may still have a recording to finish.
+    let until = Instant::now() + Duration::from_secs(300);
+    while unsafe { libc::flock(lock, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if Instant::now() > until {
+            bail!("{} is in use by another brenTV", folder.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        if path.as_ref().is_some_and(|p| raise(p)) {
+            std::process::exit(0);
+        }
     }
     let Some(path) = path else { return Ok(None) };
     let _ = std::fs::remove_file(&path);
@@ -583,10 +601,11 @@ fn main() {
     if let Some(listener) = listener {
         let proxy = proxy.clone();
         std::thread::spawn(move || {
-            listener
-                .incoming()
-                .take_while(|_| proxy.send_event(News::Raise).is_ok())
-                .count()
+            let raised = |other: std::io::Result<UnixStream>| {
+                let raised = proxy.send_event(News::Raise).is_ok();
+                raised.then(|| other.and_then(|mut other| other.write_all(&[1])))
+            };
+            listener.incoming().map_while(raised).count()
         });
     }
     let mut program = Program {

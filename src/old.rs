@@ -1,208 +1,100 @@
 //! Takes over the library of brenTV 1.0 and older, an SQLite database, when
-//! there is no other yet. The database stays as it is for a month, for those
-//! who want to go back.
+//! there is no other yet. The database stays as it is, for good: nothing here
+//! writes to it or removes it.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::ffi::c_int;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::alike;
-use crate::catalog::{Builder, Part, Row, playlist_id};
+use crate::catalog::{Builder, Part, Row, plain, playlist_id};
 use crate::kind::{LIVE, SERIES};
+use crate::sqlite::{Cells, Db, Mode};
 use crate::state::*;
+use crate::store::Show;
 use crate::util::hash;
 
 pub const FILE: &str = "db_rust.sqlite";
 
-struct Sqlite {
-    open: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
-    close: unsafe extern "C" fn(*mut c_void) -> c_int,
-    prepare: unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        c_int,
-        *mut *mut c_void,
-        *const c_void,
-    ) -> c_int,
-    step: unsafe extern "C" fn(*mut c_void) -> c_int,
-    finalize: unsafe extern "C" fn(*mut c_void) -> c_int,
-    kind: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    number: unsafe extern "C" fn(*mut c_void, c_int) -> i64,
-    blob: unsafe extern "C" fn(*mut c_void, c_int) -> *const u8,
-    bytes: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    error: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+/// The database, and a copy of it if that is what is read.
+struct Old {
+    db: Db,
+    copy: Option<PathBuf>,
 }
 
-#[cfg(target_os = "ios")]
-fn sqlite() -> Option<Sqlite> {
-    #[link(name = "sqlite3")]
-    unsafe extern "C" {
-        fn sqlite3_open_v2(
-            name: *const c_char,
-            db: *mut *mut c_void,
-            flags: c_int,
-            vfs: *const c_char,
-        ) -> c_int;
-        fn sqlite3_close(db: *mut c_void) -> c_int;
-        fn sqlite3_prepare_v2(
-            db: *mut c_void,
-            sql: *const c_char,
-            len: c_int,
-            s: *mut *mut c_void,
-            tail: *const c_void,
-        ) -> c_int;
-        fn sqlite3_step(s: *mut c_void) -> c_int;
-        fn sqlite3_finalize(s: *mut c_void) -> c_int;
-        fn sqlite3_column_type(s: *mut c_void, i: c_int) -> c_int;
-        fn sqlite3_column_int64(s: *mut c_void, i: c_int) -> i64;
-        fn sqlite3_column_blob(s: *mut c_void, i: c_int) -> *const u8;
-        fn sqlite3_column_bytes(s: *mut c_void, i: c_int) -> c_int;
-        fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
-    }
-    Some(Sqlite {
-        open: sqlite3_open_v2,
-        close: sqlite3_close,
-        prepare: sqlite3_prepare_v2,
-        step: sqlite3_step,
-        finalize: sqlite3_finalize,
-        kind: sqlite3_column_type,
-        number: sqlite3_column_int64,
-        blob: sqlite3_column_blob,
-        bytes: sqlite3_column_bytes,
-        error: sqlite3_errmsg,
-    })
-}
-
-#[cfg(not(target_os = "ios"))]
-fn sqlite() -> Option<Sqlite> {
-    use crate::net::{library, symbol};
-    let s = library(&[c"libsqlite3.so.0"])?;
-    unsafe {
-        Some(Sqlite {
-            open: symbol(s, c"sqlite3_open_v2")?,
-            close: symbol(s, c"sqlite3_close")?,
-            prepare: symbol(s, c"sqlite3_prepare_v2")?,
-            step: symbol(s, c"sqlite3_step")?,
-            finalize: symbol(s, c"sqlite3_finalize")?,
-            kind: symbol(s, c"sqlite3_column_type")?,
-            number: symbol(s, c"sqlite3_column_int64")?,
-            blob: symbol(s, c"sqlite3_column_blob")?,
-            bytes: symbol(s, c"sqlite3_column_bytes")?,
-            error: symbol(s, c"sqlite3_errmsg")?,
+impl Old {
+    fn open(path: &Path) -> Result<Old> {
+        if let Ok(db) = open(path, Mode::Read) {
+            return Ok(Old { db, copy: None });
+        }
+        // Some SQLite has to put the log of changes in order first, which may
+        // only happen to a copy.
+        let copy = path.with_extension("copy");
+        for end in ["", "-wal"] {
+            let from = format!("{}{end}", path.display());
+            if Path::new(&from).exists() {
+                std::fs::copy(from, format!("{}{end}", copy.display()))?;
+            }
+        }
+        Ok(Old {
+            db: open(&copy, Mode::Write)?,
+            copy: Some(copy),
         })
     }
 }
 
-struct Db {
-    lib: Sqlite,
-    db: *mut c_void,
+/// Opens it and makes sure that it can be read.
+fn open(path: &Path, mode: Mode) -> Result<Db> {
+    let db = Db::open(path, mode)?;
+    db.number("SELECT count(*) FROM sqlite_master")?;
+    Ok(db)
 }
 
-/// The columns of a row.
-struct Cells<'a>(&'a Sqlite, *mut c_void);
-
-impl Cells<'_> {
-    fn number(&self, i: c_int) -> Option<i64> {
-        let null = unsafe { (self.0.kind)(self.1, i) } == 5;
-        (!null).then(|| unsafe { (self.0.number)(self.1, i) })
-    }
-
-    fn blob(&self, i: c_int) -> &[u8] {
-        let (at, len) = unsafe { ((self.0.blob)(self.1, i), (self.0.bytes)(self.1, i)) };
-        if at.is_null() || len <= 0 {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(at, len as usize) }
-    }
-
-    fn text(&self, i: c_int) -> &str {
-        std::str::from_utf8(self.blob(i)).unwrap_or("")
-    }
-
-    fn string(&self, i: c_int) -> String {
-        self.text(i).into()
-    }
-}
-
-impl Db {
-    fn open(path: &Path) -> Result<Db> {
-        const READ_ONLY: c_int = 1;
-        const READ_WRITE: c_int = 2;
-        // Some SQLite can't read one with a log of changes before it has put
-        // the log in order.
-        Db::open_as(path, READ_ONLY).or_else(|_| Db::open_as(path, READ_WRITE))
-    }
-
-    fn open_as(path: &Path, mode: c_int) -> Result<Db> {
-        let lib = sqlite()
-            .ok_or_else(|| anyhow!("SQLite is missing. Install it and start brenTV again"))?;
-        let name = CString::new(path.to_string_lossy().as_bytes())?;
-        let mut db = std::ptr::null_mut();
-        let result = unsafe { (lib.open)(name.as_ptr(), &mut db, mode, std::ptr::null()) };
-        let db = Db { lib, db };
-        if result != 0 {
-            bail!(db.trouble());
-        }
-        db.each("SELECT name FROM sqlite_master", |_| {})?;
-        Ok(db)
-    }
-
-    fn trouble(&self) -> String {
-        unsafe { CStr::from_ptr((self.lib.error)(self.db)) }
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn each(&self, sql: &str, mut row: impl FnMut(Cells)) -> Result<()> {
-        let sql = CString::new(sql)?;
-        let mut s = std::ptr::null_mut();
-        let null = std::ptr::null();
-        if unsafe { (self.lib.prepare)(self.db, sql.as_ptr(), -1, &mut s, null) } != 0 {
-            bail!(self.trouble());
-        }
-        let end = loop {
-            match unsafe { (self.lib.step)(s) } {
-                100 => row(Cells(&self.lib, s)),
-                end => break end,
-            }
-        };
-        unsafe { (self.lib.finalize)(s) };
-        if end != 101 {
-            bail!(self.trouble());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Db {
+impl Drop for Old {
     fn drop(&mut self) {
-        unsafe { (self.lib.close)(self.db) };
+        for end in ["", "-wal", "-shm"] {
+            if let Some(copy) = &self.copy {
+                let _ = std::fs::remove_file(format!("{}{end}", copy.display()));
+            }
+        }
     }
 }
 
-/// Removes the old library a month after it was taken over or last used.
-pub fn forget(folder: &Path) {
-    let path = folder.join(FILE);
-    let since = std::fs::metadata(path).and_then(|file| file.modified());
-    let since = since.ok().and_then(|time| time.elapsed().ok());
-    if since.is_some_and(|time| time > Duration::from_secs(30 * 24 * 3600)) {
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(folder.join(format!("{FILE}{end}")));
-        }
+/// The key of a channel, series or video as it is now: names have no control
+/// characters any more.
+fn key(source: Option<i64>, key: &str) -> Key {
+    let key = match key.split_once('\t') {
+        Some((url, name)) => format!("{url}\t{}", plain(name)),
+        None => key.into(),
+    };
+    Key {
+        source: source.unwrap_or(0) as u32,
+        key,
     }
+}
+
+/// An episode from its key, name, season, number and address, which are the
+/// columns after the number of its series.
+fn episode(c: &Cells, i: c_int) -> Option<Episode> {
+    Some(Episode {
+        series: c.number(i)?,
+        id: c.text(i + 1).rsplit(':').next()?.parse().ok()?,
+        name: c.string(i + 2),
+        season: c.number(i + 3).unwrap_or(NO_SEASON),
+        number: c.number(i + 4),
+        file: file_kind(c.text(i + 5)).into(),
+    })
 }
 
 /// Reads everything, and writes the lists to where [`Part`] looks for them.
-pub fn read(folder: &Path) -> Result<State> {
-    let db = Db::open(&folder.join(FILE))?;
-    let mut version = 0;
-    db.each("PRAGMA user_version", |c| {
-        version = c.number(0).unwrap_or(0)
-    })?;
+/// Returns the known episodes as well.
+pub fn read(folder: &Path) -> Result<(State, Vec<Show>)> {
+    let old = Old::open(&folder.join(FILE))?;
+    let db = &old.db;
+    let version = db.number("PRAGMA user_version")?;
     if version > 9 {
         bail!("It was made by a newer version");
     }
@@ -245,7 +137,6 @@ pub fn read(folder: &Path) -> Result<State> {
                 }),
                 updated: c.number(16).unwrap_or(0),
                 stats: stats(c.blob(17)),
-                marks: [0; 3],
             });
         },
     )?;
@@ -300,7 +191,7 @@ pub fn read(folder: &Path) -> Result<State> {
     db.each(
         &format!(
             "SELECT c.source_id, c.ext_key, c.favorite, {chosen}, {hidden}, c.last_watched, {unwatched},
-            p.position, {}, c.series_id, c.name, s.season_number, c.episode_num, c.url
+            p.position, {}, c.series_id, c.ext_key, c.name, s.season_number, c.episode_num, c.url
             FROM channels c LEFT JOIN movie_positions p ON p.channel_id = c.id
             LEFT JOIN seasons s ON s.id = c.season_id
             WHERE c.ext_key IS NOT NULL AND (c.favorite > 0 OR c.last_watched IS NOT NULL
@@ -308,18 +199,8 @@ pub fn read(folder: &Path) -> Result<State> {
             since(8, "p.updated_at")
         ),
         |c| {
-            let key = Key { source: c.number(0).unwrap_or(0) as u32, key: c.string(1) };
-            let id = key.key.rsplit(':').next().and_then(|id| id.parse().ok());
-            let episode = c.number(9).zip(id).map(|(series, id)| Episode {
-                series,
-                id,
-                name: c.string(10),
-                season: c.number(11).unwrap_or(NO_SEASON),
-                number: c.number(12),
-                file: file_kind(c.text(13)).into(),
-            });
             state.marks.push(Mark {
-                key,
+                key: key(c.number(0), c.text(1)),
                 favorite: c.number(2).unwrap_or(0),
                 favorite_at: c.number(3),
                 hidden: c.number(4) == Some(1),
@@ -327,7 +208,7 @@ pub fn read(folder: &Path) -> Result<State> {
                 unwatched: c.number(6),
                 position: c.number(7),
                 position_at: c.number(8),
-                episode,
+                episode: episode(&c, 9),
                 kind: None,
             });
         },
@@ -335,10 +216,7 @@ pub fn read(folder: &Path) -> Result<State> {
     db.each(
         "SELECT source_id, ext_key, kind, target_source_id, target_ext_key FROM alt_overrides",
         |c| {
-            let key = |i| Key {
-                source: c.number(i).unwrap_or(0) as u32,
-                key: c.string(i + 1),
-            };
+            let key = |i| key(c.number(i), c.text(i + 1));
             let what = match c.number(2) {
                 Some(1) => Choice::With(key(3)),
                 Some(2) => Choice::Preferred,
@@ -369,18 +247,46 @@ pub fn read(folder: &Path) -> Result<State> {
             .cloned(),
         unmatched: None,
     };
-    jobs(&db, &saved, &mut state)?;
+    jobs(db, &saved, &mut state)?;
     lists(
-        &db,
+        db,
         folder,
         &state,
         since(6, "c.archive_days"),
         since(6, "c.epg_id"),
     )?;
-    // The month of [`forget`] begins now.
-    let file = std::fs::File::options().write(true).open(folder.join(FILE));
-    let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
-    Ok(state)
+    let shows = shows(db)?;
+    Ok((state, shows))
+}
+
+/// The episodes of the series that were opened once.
+fn shows(db: &Db) -> Result<Vec<Show>> {
+    let mut all: Vec<Show> = vec![];
+    db.each(
+        "SELECT c.source_id, c.series_id, c.ext_key, c.name, s.season_number, c.episode_num, c.url
+        FROM channels c LEFT JOIN seasons s ON s.id = c.season_id
+        WHERE c.series_id IS NOT NULL AND c.ext_key IS NOT NULL
+        ORDER BY c.source_id, c.series_id, s.season_number, c.episode_num, c.id",
+        |c| {
+            let (Some(source), Some(e)) = (c.number(0), episode(&c, 1)) else {
+                return;
+            };
+            let source = source as u32;
+            match all.last_mut() {
+                Some(show) if (show.source, show.series) == (source, e.series) => {
+                    show.episodes.push(e);
+                }
+                _ => all.push(Show {
+                    source,
+                    series: e.series,
+                    name: String::new(),
+                    fetched: 0,
+                    episodes: vec![e],
+                }),
+            }
+        },
+    )?;
+    Ok(all)
 }
 
 /// The channels, movies and series, so that nothing has to be fetched first.
@@ -432,7 +338,7 @@ fn lists(db: &Db, folder: &Path, state: &State, days: &str, guide: &str) -> Resu
     )?;
     for ((source, kind), (builder, _)) in parts {
         if state.sources.iter().any(|s| s.id as i64 == source) {
-            builder.write(&Part::path(folder, source as u32, kind))?;
+            builder.write(&Part::path(folder, source as u32, kind), 0)?;
         }
     }
     Ok(())
@@ -513,7 +419,6 @@ fn settings(saved: &HashMap<String, String>, groups: &HashMap<i64, Key>) -> Sett
         low_latency: !on("useStreamingCaching", true),
         number_keys: on("numberKeySwitching", false),
         find_qualities: on("autoQualityDiscovery", true),
-        native_player: on("iosNativePlayer", true),
         prefer_hls: on("iosPreferHls", true),
         background_audio: on("backgroundAudio", true),
         auto_pip: on("autoPip", true),
@@ -561,11 +466,7 @@ fn jobs(db: &Db, saved: &HashMap<String, String>, state: &mut State) -> Result<(
         numbers.join(",")
     );
     db.each(&sql, |c| {
-        let key = Key {
-            source: c.number(1).unwrap_or(0) as u32,
-            key: c.string(2),
-        };
-        keys.insert(c.number(0).unwrap_or(0), key);
+        keys.insert(c.number(0).unwrap_or(0), key(c.number(1), c.text(2)));
     })?;
     let key_of = |job: &Value| {
         job["channelId"]
@@ -764,5 +665,38 @@ mod tests {
             "mkv"
         );
         assert_eq!(file_kind("http://a.example/live/me/secret/7"), "ts");
+    }
+
+    /// A name with a line break has a new key, and a video that only waits to
+    /// be downloaded is found by it, though nothing marks it.
+    #[test]
+    fn what_only_a_download_names_is_kept() {
+        let folder = std::env::temp_dir().join(format!("brentv-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = include_bytes!("../tests/1.0.0.sqlite.gz");
+        let old = crate::gzip::unpack(old, 1 << 20).unwrap();
+        std::fs::write(folder.join(FILE), old).unwrap();
+        let db = Db::open(&folder.join(FILE), Mode::Write).unwrap();
+        db.run(
+            r#"UPDATE settings SET value = '[
+            {"id":"d1","channelId":50,"sourceId":1,"title":"Part 3","file":"/tmp/3.mkv","state":"paused"},
+            {"id":"d2","channelId":39,"sourceId":2,"title":"Own Film","file":"/tmp/o.mkv","state":"queued"}
+            ]' WHERE key = 'downloadJobs';
+            UPDATE channels SET name = 'Own' || char(10) || 'Film',
+            ext_key = 'http://a.example/film.mkv' || char(9) || 'Own' || char(10) || 'Film' WHERE id = 39"#,
+        )
+        .unwrap();
+        drop(db);
+        let store = crate::store::Store::open(&folder);
+        assert_eq!(store.broken, None);
+        let names = ["Series - S02E03 - Part 3", "Own Film"];
+        assert_eq!(store.state.downloads.len(), names.len());
+        for (download, name) in store.state.downloads.iter().zip(names) {
+            let item = store.find(download.key.as_ref().unwrap()).expect(name);
+            assert_eq!(item.name, name);
+            assert!(item.url.starts_with("http"), "{}", item.url);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -15,7 +15,7 @@ use crate::app::{App, Shell};
 use crate::jobs;
 use crate::net::{AGENT, Request, Transfer, Trouble};
 use crate::ui::text::{Mask, Wanted};
-use crate::ui::{Event, Key, Mods, System};
+use crate::ui::{Event, Key, Keys, Mods, System};
 
 #[repr(C)]
 pub struct Field {
@@ -25,7 +25,7 @@ pub struct Field {
     text: *const c_char,
     hint: *const c_char,
     secret: bool,
-    address: bool,
+    keys: Keys,
 }
 
 #[repr(C)]
@@ -175,12 +175,20 @@ unsafe extern "C" fn br_start(home: *const c_char, data: *const c_char) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn br_resize(w: i32, h: i32, scale: f32, insets: &[f32; 4], keyboard: f32) {
+unsafe extern "C" fn br_resize(
+    w: i32,
+    h: i32,
+    scale: f32,
+    text: f32,
+    insets: &[f32; 4],
+    keyboard: f32,
+) {
     shell(|s| {
+        s.ui.text = text;
         s.ui.resize(w, h, scale);
         let factor = factor(s);
         s.ui.insets = insets.map(|i| i * factor);
-        s.ui.keyboard = keyboard * factor;
+        s.ui.set_keyboard(keyboard * factor);
         s.news();
     });
 }
@@ -238,6 +246,7 @@ unsafe extern "C" fn br_key(
             logo: false,
         };
         s.event(Event::Key(key, unsafe { rust_text(text) }));
+        s.event(Event::KeyUp(key));
         s.ui.mods = Mods::default();
     });
 }
@@ -309,6 +318,7 @@ extern "C" fn br_active(on: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn br_expired() {
     tell(App::expired);
+    jobs::finish();
 }
 
 #[unsafe(no_mangle)]
@@ -350,7 +360,7 @@ extern "C" fn br_field_shown() -> *const Field {
             text: texts[0].as_ptr(),
             hint: texts[1].as_ptr(),
             secret: f.secret,
-            address: f.address,
+            keys: f.keys,
         };
         Some((field, texts))
     });

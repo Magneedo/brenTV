@@ -35,7 +35,7 @@ use dvr::Full;
 pub const NAME: &str = "brenTV";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NEWS: &str = "\
-- brenTV is now one small program written from scratch: it starts at once and uses far less memory and battery
+- brenTV is now one small program written from scratch: it starts at once and uses far less memory and processor time
 - Your sources, favorites, history, positions, settings, recordings and downloads were taken over
 - Lists show everything at once: no more loading while you scroll
 - The program guide keeps the channel names in view and shows what is on now";
@@ -103,8 +103,12 @@ pub struct App {
     pub titles: Titles,
     /// The channels on screen whose programmes are wanted.
     view: Vec<(Who, crate::store::Id)>,
-    /// Lists are being fetched at the start.
+    /// A new database took the place of a damaged one.
+    renewed: bool,
+    /// Lists are being fetched.
     refreshing: bool,
+    /// Sources to refresh after that, and what follows then.
+    refreshes: VecDeque<(Vec<u32>, settings::AndThen)>,
     player: play::Player,
     #[cfg(target_os = "ios")]
     phone: phone::Phone,
@@ -237,7 +241,9 @@ impl App {
             act: None,
             titles: Titles::default(),
             view: vec![],
+            renewed: false,
             refreshing: false,
+            refreshes: VecDeque::new(),
             player: Default::default(),
             #[cfg(target_os = "ios")]
             phone: Default::default(),
@@ -251,10 +257,17 @@ impl App {
         app.recover_recordings();
         app.recover_downloads();
         if let Some(broken) = app.store.broken.clone() {
-            app.ask(Dialog::new("Your library cannot be read").text(format!(
-                "{broken}\n\nNothing is saved until the file is repaired or moved away."
-            )));
+            app.unreadable(broken);
+            return app;
         }
+        if let Some(notice) = app.store.notice.take() {
+            app.ask(
+                Dialog::new("Library restored")
+                    .text(notice)
+                    .buttons(&["OK"]),
+            );
+        }
+        app.check_library();
         let first = app.store.state.settings.first_page();
         app.go(first);
         if app.store.state.settings.refresh_on_start && !app.store.state.sources.is_empty() {
@@ -265,13 +278,55 @@ impl App {
         app
     }
 
+    /// Nothing else can be done: a new library would write over the lists of
+    /// the one that cannot be read.
+    fn unreadable(&mut self, why: String) {
+        let text = format!("{why}\n\nRepair the file or move it away, then start brenTV again.");
+        let dialog = Dialog::new("Your library cannot be read").text(text);
+        self.ask(dialog.buttons(&[]).then(|app, _| app.unreadable(why)));
+    }
+
+    /// Has another thread look for damage a failing disk did. A list with
+    /// some comes from the provider again.
+    fn check_library(&mut self) {
+        self.store.back_up();
+        let files = self.store.files();
+        work(
+            move || files.into_iter().filter(|f| !f.is_whole()).collect(),
+            |app, bad: Vec<crate::catalog::File>| {
+                let mut sources = std::mem::take(&mut app.store.damaged);
+                for file in bad.iter().filter(|f| !f.is_whole()) {
+                    let _ = std::fs::remove_file(&file.path);
+                    sources.push(file.source);
+                }
+                sources.dedup();
+                if !sources.is_empty() {
+                    app.store.load();
+                    app.say("A list was damaged on the disk and is fetched again.");
+                    app.refresh(sources, |_, _| ());
+                }
+            },
+        );
+    }
+
+    /// Something could not be saved. All of it is still here, and is saved
+    /// again: at once to a new file if the old one was damaged, or later.
+    pub fn not_saved(&mut self, why: String, damaged: bool) {
+        self.store.not_saved();
+        if damaged && !std::mem::replace(&mut self.renewed, true) {
+            return self.store.touch();
+        }
+        self.trouble(format!("{why}. Check the free disk space."));
+        self.after("save", 30_000, |app| app.store.touch());
+    }
+
     /// Tells what is new after an update.
     fn news(&mut self) {
         let state = &mut self.store.state;
         if state.sources.is_empty() {
             state.seen = VERSION.into();
         }
-        if state.seen == VERSION || self.store.broken.is_some() {
+        if state.seen == VERSION {
             return;
         }
         let dialog = Dialog::new(format!("New in brenTV {VERSION}"));
@@ -519,7 +574,7 @@ impl App {
         let Some(mut page) = page else { return };
         level.place = page.place();
         if let Some(place) = page.place() {
-            r.cut_bottom(ui.insets[2]);
+            r.cut_bottom(ui.insets[2].max(ui.keyboard));
             let hidden = ui.keyboard > 0.0 || self.store.state.settings.tv;
             let bar = r.cut_bottom(if hidden { 0.0 } else { 76.0 });
             self.bar(ui, bar, place);
@@ -547,7 +602,11 @@ impl App {
             let place = rect(r.x + i as f32 * width, r.y, width, r.h);
             let tap = ui.tap(ui.id(("bar", i)), place);
             let on = *page == here;
-            let pill = rect(place.x + (width - 60.0) / 2.0, r.y + 10.0, 60.0, 32.0);
+            // Little room is for the pictures alone.
+            let named = width >= 60.0;
+            let down = if named { 10.0 } else { 20.0 };
+            let wide = width.min(60.0);
+            let pill = rect(place.x + (width - wide) / 2.0, r.y + down, wide, 32.0);
             if on {
                 ui.say(place, "Selected");
                 ui.fill(pill, 16.0, ACCENT);
@@ -561,7 +620,10 @@ impl App {
             ui.icon(pill, icon_of(*page), 24.0, color);
             let label = rect(place.x + 1.0, pill.bottom() + 4.0, width - 2.0, 16.0);
             let style = Style::new(if width < 70.0 { 10.5 } else { 12.0 });
-            ui.label_at(label, name_of(*page), style, color, Align::Center);
+            match named {
+                true => _ = ui.label_at(label, name_of(*page), style, color, Align::Center),
+                false => ui.say(place, name_of(*page)),
+            }
             if tap.clicked {
                 self.visit(ui, *page);
             }
@@ -603,8 +665,10 @@ impl App {
     /// Goes to a page of the bar; the one that is open stays as it is.
     fn visit(&mut self, ui: &mut Ui, place: Place) {
         let open = self.levels.len() == 1 && self.levels[0].place == Some(place);
-        if !open {
-            self.go(place);
+        match self.store.state.settings.tv {
+            _ if open => {}
+            true => self.enter(place),
+            false => self.go(place),
         }
         ui.again();
     }
@@ -614,7 +678,10 @@ impl App {
     pub fn head(&mut self, ui: &mut Ui, r: &mut Rect, title: &str) {
         let mut top = r.cut_top(56.0);
         let back = top.cut_left(56.0);
-        if self.levels.len() > 1 && !self.store.state.settings.tv {
+        // TV mode has none in the lists.
+        let place = self.levels.last().and_then(|l| l.place);
+        let list = !matches!(place, None | Some(Place::Recordings | Place::Settings));
+        if self.levels.len() > 1 && !(list && self.store.state.settings.tv) {
             if ui.icon_button(back, icons::ARROW_BACK, "Back") {
                 self.back();
             }
@@ -635,7 +702,7 @@ impl App {
         }
         let settings = &self.store.state.settings;
         let listed = self.levels.last().and_then(|l| l.place);
-        if !settings.shortcuts || listed.is_none() || settings.tv {
+        if !settings.shortcuts || listed.is_none() {
             return;
         }
         let pages = settings.pages();
@@ -818,6 +885,8 @@ impl App {
         self.finish_downloads();
         self.finish_recordings();
         self.sync_at_end();
+        // Again, if it could not be saved before.
+        self.store.touch();
         self.store.save();
     }
 }

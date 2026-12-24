@@ -133,7 +133,11 @@ impl Movie {
         let name = CString::new(format!("input.{end}")).ok()?;
         let stop = source.stop.clone();
         source.until = Some(Instant::now() + Duration::from_secs(wait));
-        let movie = Movie::open(name, Box::into_raw(Box::new(source)), !live, &stop)?;
+        if !live {
+            source.read(&mut [])?;
+        }
+        let can_seek = source.can_seek;
+        let movie = Movie::open(name, Box::into_raw(Box::new(source)), can_seek, &stop)?;
         unsafe { (*movie.source).until = None };
         Some(movie)
     }
@@ -178,6 +182,8 @@ pub struct Ready {
     pub offset: f64,
     /// Nothing is added any more.
     pub ended: Arc<AtomicBool>,
+    /// It ends before the film does, because the connection broke.
+    pub cut: Arc<AtomicBool>,
     _server: Server,
 }
 
@@ -195,14 +201,18 @@ pub enum Found {
 /// Starts to convert, and waits for something to play.
 fn begin(movie: Movie, how: How, start: f64, wait: u64) -> Option<Ready> {
     let stop = movie.stop.clone();
+    let cut = unsafe { &*movie.source }.cut.clone();
     let server = Server::new(&std::env::temp_dir(), stop.clone()).ok()?;
     let (ended, begun) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicI64::new(0)),
     );
     let (folder, end, from) = (server.folder.clone(), ended.clone(), begun.clone());
+    let short = cut.clone();
     std::thread::spawn(move || {
-        movie.convert(how, &folder.0, start, 0, &from, &AtomicI64::new(0));
+        if !movie.convert(how, &folder.0, start, 0, &from, &AtomicI64::new(0)) {
+            short.store(true, Relaxed);
+        }
         end.store(true, Relaxed);
     });
     let own = |name| server.folder.0.join(name);
@@ -233,6 +243,7 @@ fn begin(movie: Movie, how: How, start: f64, wait: u64) -> Option<Ready> {
         url: server.url(name),
         offset,
         ended,
+        cut,
         _server: server,
     })
 }
@@ -341,7 +352,7 @@ fn make(
     let to = Folder(std::env::temp_dir().join(format!("{PREFIX}convert-{id}")));
     std::fs::create_dir_all(&to.0).map_err(|_| FAILED)?;
     let most = (facts.duration * (8e6 + facts.audios as f64 * 192e3) / 8.0) as i64;
-    if free_space(&to.0).map_err(|_| FAILED)? < bytes.max(most) + (64 << 20) {
+    if free_space(&to.0).map_err(|_| FAILED)? < bytes.max(most).saturating_add(64 << 20) {
         return Err(NO_ROOM);
     }
     let out = to.0.join("video.mp4");

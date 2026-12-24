@@ -204,13 +204,15 @@ impl App {
         let at = now();
         let busy =
             |id: u64, dvr: &Dvr| dvr.starting.contains(&id) || dvr.runs.iter().any(|r| r.id == id);
-        let all: Vec<_> = self
+        let mut all: Vec<_> = self
             .store
             .state
             .recordings
             .iter()
             .map(|r| (r.id, r.state, r.start, r.stop))
             .collect();
+        // What ends makes room for what begins.
+        all.sort_by_key(|r| r.1 != Recorded::Recording);
         let mut next = i64::MAX;
         for (id, state, start, stop) in all {
             match state {
@@ -315,7 +317,7 @@ impl App {
             std::fs::create_dir_all(&folder)?;
             anyhow::Ok(media::free_name(&folder, &name, &taken))
         };
-        const FAILED: &str = "Could not start recording. Install ffmpeg (pacman -S ffmpeg) and check the destination folder.";
+        const FAILED: &str = "Could not start recording. Install ffmpeg (on Arch: pacman -S ffmpeg) and check the destination folder.";
         if player.is_some() {
             return work(file, move |app, file| match file {
                 Ok(file) if app.record_here(Some(&file)) => app.recording_began(id, file, true),
@@ -485,18 +487,22 @@ impl App {
             }
             self.finish_player_file(&r, Some(note));
         }
+        if !reloading {
+            self.dvr.interrupted.clear();
+        }
     }
 
-    /// The player shows its stream again.
+    /// The player shows its channel again, maybe by another feed.
     pub fn go_on_recording(&mut self) {
         for id in std::mem::take(&mut self.dvr.interrupted) {
-            let here = self.player.on.as_ref().map(|on| on.item.key.clone());
-            let Some(r) = self.recording(id).cloned() else {
+            let (Some(r), Some(on)) = (self.recording(id).cloned(), &self.player.on) else {
                 continue;
             };
-            if Some(&r.key) == here.as_ref() && r.stop > now() + 10 {
+            if on.feeds.iter().any(|f| f.0.key == r.key) && r.stop > now() + 10 {
                 let r = Recording {
                     id: self.new_id(),
+                    key: on.item.key.clone(),
+                    identity: self.store.identity(&on.item),
                     start: now(),
                     state: Recorded::Scheduled,
                     by_player: false,
@@ -658,19 +664,28 @@ impl App {
         });
     }
 
-    fn record_programme_now(&mut self, item: Item) {
-        let row = self.store.find_row(&item.key);
-        let place = match row {
+    /// Finds out when the programme ends that a channel shows.
+    pub fn programme_end(
+        &mut self,
+        item: &Item,
+        done: impl FnOnce(&mut App, Option<i64>) + Send + 'static,
+    ) {
+        let place = match self.store.find_row(&item.key) {
             Some(crate::store::Id::Row(row)) => self.guide_place(row),
             _ => None,
         };
-        work(
-            move || place.and_then(|p| guide::now_next(&p).ok()?.now),
-            move |app, programme| match programme.map(|p| p.stop).filter(|t| *t > now()) {
-                Some(stop) => app.record_until(item, stop),
-                None => app.say("No current program end time is available. Choose a duration."),
-            },
-        );
+        let look = move || {
+            let programme = place.and_then(|p| guide::now_next(&p).ok()?.now);
+            programme.map(|p| p.stop).filter(|t| *t > now())
+        };
+        work(look, done);
+    }
+
+    fn record_programme_now(&mut self, item: Item) {
+        self.programme_end(&item.clone(), move |app, end| match end {
+            Some(stop) => app.record_until(item, stop),
+            None => app.say("No current program end time is available. Choose a duration."),
+        });
     }
 
     fn ask_duration(&mut self, item: Item) {
@@ -679,7 +694,7 @@ impl App {
             minutes.filter(|m| (1..=1440).contains(m))
         };
         let dialog = Dialog::new("Recording duration")
-            .field("90", "Minutes (1–1440)", dialog::Look::Text)
+            .field("90", "Minutes (1–1440)", dialog::Look::Number)
             .buttons(&["Cancel", "Record"])
             .check(move |a| {
                 minutes(a)
@@ -697,7 +712,7 @@ impl App {
     pub fn record_programme(&mut self, item: Item, p: &Programme) {
         let media = &self.store.state.media;
         let (before, after) = (media.before.clamp(0, 60), media.after.clamp(0, 120));
-        let (start, stop) = ((p.start - before * 60).max(now()), p.stop + after * 60);
+        let (start, stop) = (p.start - before * 60, p.stop + after * 60);
         self.plan_recording(item, p.title.clone(), start, stop, |app, plan| {
             app.settle_plan(plan.recording, plan.limit, |_| {});
         });
@@ -757,9 +772,9 @@ impl App {
 
     fn miss_ffmpeg(&mut self) {
         if self.player.is_open() && !self.player.is_inside() {
-            return self.notice("Install ffmpeg to record: pacman -S ffmpeg", 8.0);
+            return self.notice("Install ffmpeg to record (on Arch: pacman -S ffmpeg)", 8.0);
         }
-        let text = "Install ffmpeg, then try again:\n\npacman -S ffmpeg";
+        let text = "Install ffmpeg, then try again. On Arch:\n\npacman -S ffmpeg";
         self.ask(Dialog::new("ffmpeg is required to record").text(text));
     }
 

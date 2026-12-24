@@ -96,9 +96,11 @@ impl Timeline {
             hidden: false,
         });
         rows.retain(|row| matches!(row, Entry::Row(_)));
-        if let Some(first) = self.first.as_ref().and_then(|i| store.find_row(&i.key)) {
-            rows.retain(|row| *row != first);
-            rows.insert(0, first);
+        if let Some(item) = &self.first {
+            // Asked for at a channel: that one, then the others of its source.
+            let (first, source) = (store.find_row(&item.key), item.key.source);
+            rows.retain(|row| store.is_from(*row, source) && Some(*row) != first);
+            rows.splice(0..0, first);
         }
         self.rows = Arc::new(rows);
     }
