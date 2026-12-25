@@ -84,7 +84,8 @@ across sources. Links that brenTV 1.0 stored go first.
 ### Earlier versions
 
 When there is a `db_rust.sqlite` and no `state.sqlite`, `old.rs` reads the
-library of brenTV 1.0. It neither changes nor ever removes that database.
+library of brenTV 1.0, from a copy. It neither changes nor ever removes that
+database.
 
 ## Interface
 

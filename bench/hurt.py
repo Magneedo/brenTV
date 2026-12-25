@@ -4,7 +4,8 @@
 hurt.py WHAT TIMES WAY...    WHAT: kill, power, damage, full, takeover
 Build first: cargo build --release, and
 gcc -O2 -shared -fPIC -o record.so record.c. $STORAGE is the program, $RECORD
-the library, $OLD a database of brenTV 1.0 for takeover. Works in ./hurt.
+the library, $OLD a database of brenTV 1.0 for takeover, with its log if it has
+one. Works in ./hurt.
 """
 import collections, concurrent.futures, hashlib, json, os, random, re, shutil, signal, struct, subprocess, sys, time
 
@@ -14,6 +15,7 @@ LISTS, YEARS = os.environ.get("LISTS", "made:20000"), 200
 CHANGE = "50"  # of a thousand entries
 FILMS = 40
 BLOCK = 4096
+ENDS = [end for end in ("", "-wal", "-shm", "-journal") if os.path.exists(os.environ.get("OLD", "") + end)]
 
 
 def run(*args, **more):
@@ -240,7 +242,7 @@ def replay(folder, all_, to):
         os.makedirs(os.path.dirname(new), exist_ok=True)
         with open(new, "wb") as out:
             # What was in shared memory may be anything.
-            out.write(random.randbytes(32768) if path.endswith("-shm") else file.left(how))
+            out.write(random.randbytes(32768) if path.endswith("-shm") and "db_rust" not in path else file.left(how))
     return said
 
 
@@ -344,7 +346,8 @@ def takeover(way, known, number):
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     old = os.path.join(folder, "db_rust.sqlite")
-    shutil.copy(os.environ["OLD"], old)
+    for end in ENDS:
+        shutil.copy(os.environ["OLD"] + end, old + end)
     killed = 0
     if number % 2 and known:
         # The power fails once, and the database is not to have changed.
@@ -363,8 +366,9 @@ def takeover(way, known, number):
         process.kill()
         process.wait()
     done = json.loads(run("takeover", folder).stdout)
-    done["old"] = hashlib.sha256(open(old, "rb").read()).hexdigest()
-    done["left"] = sorted(n for n in os.listdir(folder) if n.startswith("db_rust"))
+    # The database and its log are as they were, and nothing is beside them.
+    done["old"] = {n[len("db_rust.sqlite"):]: hashlib.sha256(open(os.path.join(folder, n), "rb").read()).hexdigest()
+        for n in sorted(os.listdir(folder)) if n.startswith("db_rust")}
     shutil.rmtree(folder)
     return done, killed
 
@@ -382,7 +386,7 @@ def main():
             all_ = list(pool.map(lambda n: takeover("", took * 2, n), range(1, times + 1)))
             print(f"{times} takeovers, killed {sum(k for _, k in all_)} times, without power {(times + 1) // 2} times:",
                 sum(done == right for done, _ in all_), "equal to one that was not;", right["marks"].split()[0], "marks")
-            assert right["old"] == hashlib.sha256(open(os.environ["OLD"], "rb").read()).hexdigest()
+            assert right["old"] == {end: hashlib.sha256(open(os.environ["OLD"] + end, "rb").read()).hexdigest() for end in ENDS}
             for done, _ in all_:
                 if done != right:
                     print(json.dumps({k: v for k, v in done.items() if v != right.get(k)})[:300])

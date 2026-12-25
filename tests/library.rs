@@ -415,6 +415,61 @@ fn a_playlist_has_all_kinds() {
     );
 }
 
+/// A list from the net can't have files of this machine opened; one that is a
+/// file here can.
+#[test]
+fn a_list_from_the_net_opens_no_files() {
+    let list = "#EXTM3U url-tvg=\"/tmp/guide.xml\"\n#EXTINF:-1,A\nfile:///tmp/a.ts\n\
+        #EXTINF:-1,B\n/tmp/b.ts\n#EXTINF:-1,C\nrtmp://a.example/c\n";
+    let provider = Provider::new();
+    provider.say("/list.m3u", list);
+    let urls = |library: &Library| -> Vec<String> {
+        let all = library.ids(View::All, 0, "");
+        let urls = all.into_iter().map(|id| library.0.item(id).unwrap().url);
+        urls.collect()
+    };
+
+    let mut library = Library::new(Source {
+        url: format!("{}/list.m3u", provider.address),
+        ..Source::new(SourceKind::Link)
+    });
+    assert_eq!(library.refresh().error, None);
+    assert_eq!(library.0.source(library.2).unwrap().guide, "");
+    assert_eq!(library.names(View::All, 0), ["A", "B", "C"]);
+    assert_eq!(urls(&library), ["", "", "rtmp://a.example/c"]);
+
+    let mut library = Library::new(Source::new(SourceKind::File));
+    let path = library.1.join("list.m3u");
+    std::fs::write(&path, list).unwrap();
+    library.0.source_mut(library.2).unwrap().url = path.to_str().unwrap().into();
+    assert_eq!(library.refresh().error, None);
+    let source = library.0.source(library.2).unwrap();
+    assert_eq!(source.guide, "/tmp/guide.xml");
+    let own = ["file:///tmp/a.ts", "/tmp/b.ts", "rtmp://a.example/c"];
+    assert_eq!(urls(&library), own);
+}
+
+/// A login may have any letters.
+#[test]
+fn streams_have_the_login_in_their_address() {
+    let provider = Provider::full();
+    for (name, password, whole) in [
+        ("me@a.example", "s3cret", "me@a.example/s3cret"),
+        ("u/name", "p?#w%rd", "u%2Fname/p%3F%23w%25rd"),
+    ] {
+        let mut library = Library::new(Source {
+            username: name.into(),
+            password: password.into(),
+            ..provider.source()
+        });
+        assert_eq!(library.refresh().error, None);
+        let first = library.ids(View::All, 0, "")[0];
+        let url = library.0.item(first).unwrap().url;
+        let start = format!("{}/live/{whole}/", provider.address);
+        assert!(url.starts_with(&start), "{url}");
+    }
+}
+
 #[test]
 fn pieces_of_a_long_list_make_the_same_list() {
     let entry = |i: usize| {
@@ -588,7 +643,9 @@ fn everything_of_1_0_is_taken_over() {
     let library = Library::new(Source::default());
     let folder = library.1.join("old");
     std::fs::create_dir(&folder).unwrap();
-    let old = gzip::unpack(include_bytes!("1.0.0.sqlite.gz"), 1 << 20).unwrap();
+    let mut old = gzip::unpack(include_bytes!("1.0.0.sqlite.gz"), 1 << 20).unwrap();
+    // With a log, as 1.0 has it, though there is none now.
+    old[18..20].fill(2);
     std::fs::write(folder.join("db_rust.sqlite"), &old).unwrap();
     let path = folder.join("db_rust.sqlite");
     let year = std::time::Duration::from_secs(365 * 24 * 3600);
@@ -746,4 +803,7 @@ fn everything_of_1_0_is_taken_over() {
     assert_eq!(std::fs::read(&path).unwrap(), old);
     let modified = path.metadata().unwrap().modified().unwrap();
     assert_eq!(modified, long_ago);
+    for beside in ["db_rust.sqlite-wal", "db_rust.sqlite-shm", "db_rust.copy"] {
+        assert!(!folder.join(beside).exists(), "{beside}");
+    }
 }

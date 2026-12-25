@@ -4,6 +4,7 @@
 //! write can be read here and the other way around.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use chacha20poly1305::aead::{Aead, Payload};
@@ -532,7 +533,8 @@ pub fn server(typed: &str) -> Result<String> {
     let url = address::join(typed, "").filter(|u| address::origin(u).is_some());
     let url = url.ok_or_else(|| anyhow!("Enter a full https:// address"))?;
     let (https, host, _) = address::origin(&url).unwrap_or_default();
-    let here = matches!(&host[..], "localhost" | "[::1]") || host.starts_with("127.");
+    let here = matches!(&host[..], "localhost" | "[::1]")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
     ensure!(https || here, "The server address must start with https://");
     let extras = typed.contains(['?', '#', '@']);
     ensure!(
@@ -689,6 +691,8 @@ mod tests {
             "",
             "a.example",
             "http://a.example",
+            "http://127.a.example",
+            "http://127.0.0.1.a.example",
             "ftp://a.example",
             "https://u:p@a.example/",
             "https://a.example/?q",

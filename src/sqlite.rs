@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
+use crate::util::bytes;
+
 type Handle = *mut c_void;
 
 /// Declares the functions once for both ways to find them.
@@ -91,7 +93,6 @@ unsafe impl Send for Db {}
 
 #[derive(Clone, Copy)]
 pub enum Mode {
-    Read = 1,
     Write = 2,
     Create = 6,
 }
@@ -236,10 +237,7 @@ impl Cells<'_> {
 
     pub fn blob(&self, i: c_int) -> &[u8] {
         let (at, len) = unsafe { ((self.0.blob)(self.1, i), (self.0.bytes)(self.1, i)) };
-        if at.is_null() || len <= 0 {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(at, len as usize) }
+        unsafe { bytes(at, len.max(0) as usize) }
     }
 
     pub fn text(&self, i: c_int) -> &str {

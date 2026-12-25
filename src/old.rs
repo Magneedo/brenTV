@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -19,47 +22,69 @@ use crate::util::hash;
 
 pub const FILE: &str = "db_rust.sqlite";
 
-/// The database, and a copy of it if that is what is read.
+/// What makes a database whole: itself, and its log or what a change that was
+/// not finished has written over.
+const WHOLE: [&str; 3] = ["", "-wal", "-journal"];
+
+/// A copy of the database: SQLite makes and changes files beside one that it
+/// only reads.
 struct Old {
     db: Db,
-    copy: Option<PathBuf>,
+    _copy: Copy,
 }
 
 impl Old {
     fn open(path: &Path) -> Result<Old> {
-        if let Ok(db) = open(path, Mode::Read) {
-            return Ok(Old { db, copy: None });
-        }
-        // Some SQLite has to put the log of changes in order first, which may
-        // only happen to a copy.
-        let copy = path.with_extension("copy");
-        for end in ["", "-wal"] {
-            let from = format!("{}{end}", path.display());
-            if Path::new(&from).exists() {
-                std::fs::copy(from, format!("{}{end}", copy.display()))?;
+        let copy = Copy(path.with_extension("copy"));
+        // 1.0 may still run, and only what it didn't write to meanwhile is
+        // whole.
+        for _ in 0..20 {
+            copy.remove();
+            let before = written(path);
+            let copied = WHOLE.into_iter().try_for_each(|end| {
+                let (from, to) = (with(path, end), with(&copy.0, end));
+                if from.exists() {
+                    std::fs::copy(from, &to)?;
+                    std::fs::set_permissions(to, Permissions::from_mode(0o600))?;
+                }
+                anyhow::Ok(())
+            });
+            if written(path) == before {
+                copied?;
+                let db = Db::open(&copy.0, Mode::Write)?;
+                return Ok(Old { db, _copy: copy });
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(Old {
-            db: open(&copy, Mode::Write)?,
-            copy: Some(copy),
-        })
+        bail!("brenTV 1.0 is still writing to it")
     }
 }
 
-/// Opens it and makes sure that it can be read.
-fn open(path: &Path, mode: Mode) -> Result<Db> {
-    let db = Db::open(path, mode)?;
-    db.number("SELECT count(*) FROM sqlite_master")?;
-    Ok(db)
+fn with(path: &Path, end: &str) -> PathBuf {
+    format!("{}{end}", path.display()).into()
 }
 
-impl Drop for Old {
-    fn drop(&mut self) {
-        for end in ["", "-wal", "-shm"] {
-            if let Some(copy) = &self.copy {
-                let _ = std::fs::remove_file(format!("{}{end}", copy.display()));
-            }
+/// How long the files of the database are, and when they were written to.
+fn written(path: &Path) -> [Option<(u64, SystemTime)>; 3] {
+    WHOLE.map(|end| {
+        let about = std::fs::metadata(with(path, end)).ok()?;
+        Some((about.len(), about.modified().ok()?))
+    })
+}
+
+struct Copy(PathBuf);
+
+impl Copy {
+    fn remove(&self) {
+        for end in WHOLE.into_iter().chain(["-shm"]) {
+            let _ = std::fs::remove_file(with(&self.0, end));
         }
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
@@ -667,17 +692,70 @@ mod tests {
         assert_eq!(file_kind("http://a.example/live/me/secret/7"), "ts");
     }
 
-    /// A name with a line break has a new key, and a video that only waits to
-    /// be downloaded is found by it, though nothing marks it.
-    #[test]
-    fn what_only_a_download_names_is_kept() {
-        let folder = std::env::temp_dir().join(format!("brentv-old-{}", std::process::id()));
+    /// The library of 1.0 in a new folder, and still open.
+    fn old(name: &str) -> (PathBuf, Db) {
+        let folder = std::env::temp_dir().join(format!("brentv-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let old = include_bytes!("../tests/1.0.0.sqlite.gz");
         let old = crate::gzip::unpack(old, 1 << 20).unwrap();
         std::fs::write(folder.join(FILE), old).unwrap();
         let db = Db::open(&folder.join(FILE), Mode::Write).unwrap();
+        (folder, db)
+    }
+
+    /// The three files of an open database, with what is in them.
+    fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let all = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap());
+        let own = all.filter(|f| f.file_name().to_string_lossy().starts_with("db_rust"));
+        let own = own.map(|f| (f.path(), std::fs::read(f.path()).unwrap()));
+        let mut own: Vec<_> = own.collect();
+        own.sort();
+        own
+    }
+
+    /// Without a log SQLite changes the database itself, and keeps beside it
+    /// what was there before. Only that tells that a change was not finished.
+    #[test]
+    fn what_was_not_finished_is_not_taken() {
+        let (folder, db) = old("unfinished");
+        // Too much for the memory it may use, so it is in the file already.
+        db.run(
+            "PRAGMA journal_mode = DELETE; PRAGMA cache_size = 5; BEGIN;
+            UPDATE channels SET name = 'Unfinished';
+            INSERT INTO settings (key, value) VALUES ('much', hex(randomblob(200000)))",
+        )
+        .unwrap();
+        let before = files(&folder);
+        let names: Vec<_> = before.iter().map(|(path, _)| path.clone()).collect();
+        let path = folder.join(FILE);
+        assert_eq!(names, [path.clone(), with(&path, "-journal")]);
+        let unfinished = |bytes: &[u8]| bytes.windows(10).any(|w| w == b"Unfinished");
+        assert!(unfinished(&before[0].1));
+        std::fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+        let store = crate::store::Store::open(&folder);
+        assert_eq!(store.broken, None);
+        assert!(files(&folder) == before);
+        drop(db);
+        for file in std::fs::read_dir(&folder).unwrap() {
+            let path = file.unwrap().path();
+            let own = path.to_string_lossy().contains("db_rust") || path.is_dir();
+            assert!(
+                own || !unfinished(&std::fs::read(&path).unwrap()),
+                "{path:?}"
+            );
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A name with a line break has a new key, and a video that only waits to
+    /// be downloaded is found by it, though nothing marks it. 1.0 still has the
+    /// database open, with this in its log, and all three files stay as they
+    /// are.
+    #[test]
+    fn what_only_a_download_names_is_kept() {
+        let (folder, db) = old("old");
+        db.run("PRAGMA journal_mode = WAL").unwrap();
         db.run(
             r#"UPDATE settings SET value = '[
             {"id":"d1","channelId":50,"sourceId":1,"title":"Part 3","file":"/tmp/3.mkv","state":"paused"},
@@ -687,9 +765,12 @@ mod tests {
             ext_key = 'http://a.example/film.mkv' || char(9) || 'Own' || char(10) || 'Film' WHERE id = 39"#,
         )
         .unwrap();
-        drop(db);
+        let before = files(&folder);
+        assert_eq!(before.len(), 3);
         let store = crate::store::Store::open(&folder);
         assert_eq!(store.broken, None);
+        assert!(files(&folder) == before);
+        drop(db);
         let names = ["Series - S02E03 - Part 3", "Own Film"];
         assert_eq!(store.state.downloads.len(), names.len());
         for (download, name) in store.state.downloads.iter().zip(names) {

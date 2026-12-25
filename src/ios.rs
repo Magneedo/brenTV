@@ -16,6 +16,7 @@ use crate::jobs;
 use crate::net::{AGENT, Request, Transfer, Trouble};
 use crate::ui::text::{Mask, Wanted};
 use crate::ui::{Event, Key, Keys, Mods, System};
+use crate::util::bytes;
 
 #[repr(C)]
 pub struct Field {
@@ -535,7 +536,7 @@ unsafe extern "C" fn br_answer(to: *mut c_void, status: i32, headers: *const c_c
 #[unsafe(no_mangle)]
 unsafe extern "C" fn br_body(to: *mut c_void, data: *const u8, length: usize) -> bool {
     let t = unsafe { &mut *(to as *mut Transfer) };
-    t.body(unsafe { std::slice::from_raw_parts(data, length) })
+    t.body(unsafe { bytes(data, length) })
 }
 
 // --- The player and other views of the system ---

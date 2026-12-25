@@ -376,5 +376,5 @@ pub fn shortcuts() -> Dialog {
     }
     dialog.parts.push(Part::Head(String::new()));
     dialog
-        .text("Settings → Keyboard shortcuts turns off /, 1–8, Home/End, G, H, L, Ctrl+↑/↓ and ?.")
+        .text("Settings → Keyboard shortcuts turns off /, 1–7, Home/End, G, H, L, Ctrl+↑/↓ and ?.")
 }

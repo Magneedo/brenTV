@@ -93,6 +93,25 @@ fn escape(out: &mut String, text: &str, also: &str) {
     }
 }
 
+/// `text` as one step of a path. What may stand there stays as it is, such as
+/// the '@' of a mail address.
+pub fn step(text: &str) -> String {
+    let mut out = String::new();
+    escape(&mut out, text, "/?#%\\[]`{|}^");
+    out
+}
+
+/// Whether it leads to another machine, and not to a file or a device of this
+/// one, whatever a list from the net says.
+pub fn is_far(url: &str) -> bool {
+    const FAR: [&str; 17] = [
+        "http", "https", "rtmp", "rtmps", "rtmpt", "rtmpe", "rtmpte", "rtmpts", "rtsp", "rtsps",
+        "rtp", "srt", "rist", "udp", "mms", "mmsh", "mmst",
+    ];
+    let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
+    FAR.iter().any(|far| scheme.eq_ignore_ascii_case(far))
+}
+
 /// `path` without its "." and ".." steps.
 fn straight(path: &str) -> String {
     let mut steps: Vec<&str> = vec![];
@@ -197,6 +216,37 @@ mod tests {
             assert_eq!(join(base, href).as_deref(), Some(whole), "{href}");
         }
         assert_eq!(join("no address", "a"), None);
+    }
+
+    #[test]
+    fn names_and_passwords_are_one_step() {
+        for (text, whole) in [
+            ("me.2@a.example", "me.2@a.example"),
+            ("a+b=c:d!$&'()*,;~", "a+b=c:d!$&'()*,;~"),
+            ("u/name", "u%2Fname"),
+            ("p?#w%rd é", "p%3F%23w%25rd%20%C3%A9"),
+        ] {
+            assert_eq!(step(text), whole);
+        }
+    }
+
+    #[test]
+    fn lists_from_the_net_name_other_machines_only() {
+        for url in ["http://a.b/1.ts", "RTMP://a.b/x", "udp://@239.0.0.1:1234"] {
+            assert!(is_far(url), "{url}");
+        }
+        for url in [
+            "/etc/hostname",
+            "file:///etc/hostname",
+            "edl://!no_clip;/etc/hostname",
+            "lavfi://movie=/etc/hostname",
+            "concat:/etc/hostname",
+            "av://v4l2:/dev/video0",
+            "1.ts",
+            "",
+        ] {
+            assert!(!is_far(url), "{url}");
+        }
     }
 
     #[test]

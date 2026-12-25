@@ -247,6 +247,17 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What C or Swift hands over, where nothing may come without a place.
+///
+/// # Safety
+/// `at` is null, or `len` bytes are there for as long as the result is used.
+pub unsafe fn bytes<'a>(at: *const u8, len: usize) -> &'a [u8] {
+    match at.is_null() {
+        true => &[],
+        false => unsafe { std::slice::from_raw_parts(at, len) },
+    }
+}
+
 /// "1.4 GB"
 pub fn size(bytes: i64) -> String {
     let n = bytes.max(0) as f64;

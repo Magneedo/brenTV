@@ -873,7 +873,7 @@ fn takeover(folder: &Path) -> Value {
             let (path, name) = (file.path(), file.file_name());
             match name.to_string_lossy() {
                 _ if path.is_dir() => look.push(path),
-                n if n.starts_with("state.") || n.starts_with("db_rust.sqlite-") => {}
+                n if n.starts_with("state.") => {}
                 n => files.push(format!(
                     "{n} {:016x}",
                     hash(&[&std::fs::read(&path).unwrap()])

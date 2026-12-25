@@ -174,7 +174,7 @@ change that was reported as written, and then hurts it.
 | Start with a full disk | opens | opens | opens |
 | Lists: bit flipped, cut off, garbage, zeros; 400 times over all files | all noticed, fetched again | all noticed, fetched again | a flipped bit is not noticed in 10 of 50, even by `integrity_check`; all else is |
 | The person's data, same damage | **does not open**; all is lost without a copy | cut off, garbage, zeros: all noticed, comes back from the daily copy. A flipped bit: 3 of 25 wrong and not noticed | 3 of 50 flipped bits not noticed, all else is; the same daily copy would do |
-| Takeover from 1.0, killed or without power in the middle, 200 times | – | same result as without, 1.0's database unchanged to the byte | – |
+| Takeover from 1.0, killed or without power in the middle, 200 times | – | same result as without, 1.0's database and its log unchanged to the byte | – |
 
 After a kill or a power failure during an import, one kind (say, channels) can
 be new and another (movies) still old. Each is whole. This is so in all three,
@@ -250,7 +250,8 @@ queries come that no scan can answer in time, lists should move to SQLite too.
 - A part of a mapped file that the disk can't read would end a program (SQLite
   has the same trouble with its own mapping). brenTV reads zeros there, and the
   checksum tells.
-- The library of brenTV 1.0 is only read, and stays for good.
+- The library of brenTV 1.0 is only copied, and stays for good. SQLite opens the
+  copy, since it makes and changes files beside a database that it only reads.
 - A state of a newer version is not touched.
 
 ## Measure it yourself

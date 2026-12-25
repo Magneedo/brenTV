@@ -760,6 +760,7 @@ impl Store {
                         let id = part.ids()[r] as i64;
                         stream_address(source, PATHS[part.kind as usize], id, part.link(r))
                     }
+                    SourceKind::Link if !address::is_far(part.link(r)) => String::new(),
                     _ => part.link(r).into(),
                 };
                 Some(Item {
@@ -1415,10 +1416,8 @@ pub fn episode_key(e: &Episode) -> String {
 
 fn stream_address(source: &Source, path: &str, id: i64, file: &str) -> String {
     let server = address::server(&source.url).unwrap_or_default();
-    format!(
-        "{server}/{path}/{}/{}/{id}.{file}",
-        source.username, source.password
-    )
+    let [name, password] = [&source.username, &source.password].map(|s| address::step(s));
+    format!("{server}/{path}/{name}/{password}/{id}.{file}")
 }
 
 /// The number a mark's entry has in a part of `kind`; for an episode the one

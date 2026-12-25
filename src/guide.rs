@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use memchr::memchr;
 use serde_json::Value;
 
+use crate::address;
 use crate::net::{self, Request};
 use crate::state::Source;
 use crate::util::{clock_of, digits, encode, from_base64, millis, now, seconds, with_query};
@@ -293,7 +294,7 @@ fn document(source: &Source) -> Result<Document> {
 
 fn load(source: &Source) -> Result<Vec<u8>> {
     let place = source.guide.trim();
-    let body = if place.starts_with("http://") || place.starts_with("https://") {
+    let body = if address::is_far(place) {
         let request = Request {
             agent: source.agent.trim(),
             connect: 5,

@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 use super::loads::{After, Load};
-use super::play::{Among, Playing, is_local};
+use super::play::{Among, NO_ADDRESS, Playing, is_local};
 use super::*;
 use crate::convert::{self, Found, Made, Ready};
 use crate::hls;
@@ -54,6 +54,9 @@ impl App {
             return ios::stop();
         }
         let now = self.offline(&item).unwrap_or_else(|| self.preferred(&item));
+        if now.url.is_empty() {
+            return self.say(NO_ADDRESS);
+        }
         let source = if is_local(&now) { 0 } else { now.key.source };
         self.room(source, Box::new(App::ask_for_room), move |app| {
             if app.phone.opening.is_some() || app.phone.shown {

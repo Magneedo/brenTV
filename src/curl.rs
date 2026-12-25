@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, anyhow};
 
 use crate::net::{AGENT, Request, Transfer, Trouble, library, symbol};
+use crate::util::bytes;
 
 type Handle = *mut c_void;
 type Write = extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize;
@@ -56,7 +57,7 @@ thread_local!(static SESSION: RefCell<Option<Session>> = const { RefCell::new(No
 
 extern "C" fn on_body(data: *const u8, size: usize, n: usize, to: *mut c_void) -> usize {
     let (t, len) = (unsafe { &mut *(to as *mut Transfer) }, size * n);
-    match t.body(unsafe { std::slice::from_raw_parts(data, len) }) {
+    match t.body(unsafe { bytes(data, len) }) {
         true => len,
         false => usize::MAX,
     }
@@ -64,7 +65,7 @@ extern "C" fn on_body(data: *const u8, size: usize, n: usize, to: *mut c_void) -
 
 extern "C" fn on_header(data: *const u8, size: usize, n: usize, to: *mut c_void) -> usize {
     let (t, len) = (unsafe { &mut *(to as *mut Transfer) }, size * n);
-    let line = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, len) });
+    let line = String::from_utf8_lossy(unsafe { bytes(data, len) });
     t.header(&line);
     len
 }

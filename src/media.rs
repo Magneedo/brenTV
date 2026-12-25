@@ -553,6 +553,9 @@ pub fn record(url: &str, headers: &[String; 3], length: i64, file: &Path) -> Res
     if !lines.is_empty() {
         ffmpeg.args(["-headers", &lines]);
     }
+    // What ffmpeg allows a stream from the net to lead to.
+    let allowed = "http,https,tls,rtp,tcp,udp,crypto,httpproxy,data";
+    ffmpeg.args(["-protocol_whitelist", allowed]);
     // The length counts the stream's own time, and up to a minute comes at
     // once at the start, so it only ends what was forgotten.
     let length = (length.clamp(1, 14 * 86_400) + 3600).to_string();

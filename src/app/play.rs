@@ -35,6 +35,8 @@ pub fn same(a: &Item, b: &Item) -> bool {
     a.key == b.key && (!a.key.key.is_empty() || a.url == b.url)
 }
 
+pub const NO_ADDRESS: &str = "The list has no address for this that can be played.";
+
 /// Whether it plays without a connection.
 pub fn is_local(item: &Item) -> bool {
     !item.url.contains("://")
@@ -330,6 +332,9 @@ impl App {
         let now = self
             .offline(&listed)
             .unwrap_or_else(|| self.preferred(&listed));
+        if now.url.is_empty() {
+            return self.notice(NO_ADDRESS, 5.0);
+        }
         let source = if is_local(&now) { 0 } else { now.key.source };
         let full: Full = match keys && !inside {
             true => {

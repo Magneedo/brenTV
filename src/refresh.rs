@@ -818,7 +818,11 @@ impl<'a> Lines<'a> {
             if self.guide.is_empty() {
                 // "x-tvg-url" ends in the same letters.
                 let (a, b) = (attribute(line, "url-tvg=\""), attribute(line, "tvg-url=\""));
-                self.guide = if a.is_empty() { b } else { a }.into();
+                let guide = if a.is_empty() { b } else { a };
+                // Only a list of this machine may name a file of it.
+                if self.source.kind == SourceKind::File || address::origin(guide).is_some() {
+                    self.guide = guide.into();
+                }
             }
         }
         Ok(())
