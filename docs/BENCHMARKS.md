@@ -16,7 +16,7 @@ only the sizes are.
 | Linux, installed | 46.5 MB | 4.3 MB | −91% |
 | Linux, download | 17.7 MB | 1.6 MB | −91% |
 | iOS, IPA | 24.4 MB | 3.9 MB | −84% |
-| iOS, app | 59.0 MB | 7.7 MB | −87% |
+| iOS, app | 59.0 MB | 7.8 MB | −87% |
 | Library of 24,290 entries | 9.9 MB | 1.3 MB | −87% |
 
 The library is without SQLite's log (7.6 MB in 1.0.0's), which comes and goes.
