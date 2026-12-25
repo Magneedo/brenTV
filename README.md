@@ -77,7 +77,7 @@ says what the server can see.
 
 ## Related
 
-[B-Reader](https://github.com/Magneedo/b-reader) reads feeds and books.
+[brenReader](https://github.com/Magneedo/brenReader) reads feeds and books.
 [brendwl](https://github.com/Magneedo/brendwl) is the window manager brenTV is
 made for, and [brenOS](https://github.com/Magneedo/brenOS) the desktop around it.
 
