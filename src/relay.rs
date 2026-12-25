@@ -1,95 +1,41 @@
-//! A loopback relay for live streams Apple's player cannot open itself.
-//!
-//! `open` fetches the provider's MPEG-TS over TLS and reads its program map,
-//! so the app knows the codecs before choosing a player path. If the stream
-//! needs repackaging, a local FFmpeg (built without TLS) reads the same
-//! connection from `http://127.0.0.1:<port>/<token>/input.ts` and writes HLS
-//! into the session directory, which this server hands to the player.
-use crate::generated_proto::{RelayInfo, RelayRequest};
+//! What stands between a provider and Apple's player on an iPhone: finds out
+//! what a live stream consists of, reads it or a film for the converter, and
+//! hands the player what that made.
+
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow, bail};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-};
+
+use crate::net::{self, Answer, Request};
+
+// --- What a live stream consists of ---
 
 const PACKET: usize = 188;
-/// Enough for the program map even behind a long burst of video.
-const PROBE_BYTES: usize = 3 * 1024 * 1024;
 
-struct Session {
-    request: RelayRequest,
-    directory: PathBuf,
-    client: reqwest::Client,
-    closed: tokio::sync::watch::Sender<bool>,
-    /// The open provider response and what was read from it while probing.
-    /// The first `input.ts` reader takes both, so no second connection is made.
-    input: Mutex<Option<(reqwest::Response, Vec<u8>)>>,
-}
-
-static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static PORT: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
-
-fn token() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| anyhow!("No random source"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn client(request: &RelayRequest) -> Result<reqwest::Client> {
-    Ok(crate::utils::provider_client(10)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(15))
-        .danger_accept_invalid_certs(request.ignore_ssl)
-        .build()?)
-}
-
-async fn connect(
-    client: &reqwest::Client,
-    request: &RelayRequest,
-    range: Option<&str>,
-) -> Result<reqwest::Response> {
-    let url = reqwest::Url::parse(&request.url).map_err(|_| anyhow!("Invalid URL"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        bail!("Only HTTP streams can be relayed");
-    }
-    let mut get = client.get(url);
-    for (name, value) in [
-        (reqwest::header::USER_AGENT, &request.user_agent),
-        (reqwest::header::REFERER, &request.referrer),
-        (reqwest::header::ORIGIN, &request.http_origin),
-    ] {
-        if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
-            get = get.header(name, value);
-        }
-    }
-    if let Some(range) = range {
-        get = get.header(reqwest::header::RANGE, range);
-    }
-    let response = tokio::time::timeout(Duration::from_secs(12), get.send())
-        .await
-        .map_err(|_| anyhow!("Timed out"))?
-        .map_err(crate::utils::provider_error)?;
-    if !response.status().is_success() {
-        bail!("HTTP status {}", response.status().as_u16());
-    }
-    Ok(response)
-}
-
-/// Codec names FFmpeg uses, for the elementary stream types of a program.
-#[derive(Debug, Default, PartialEq)]
+/// The first program of a transport stream, by FFmpeg's names of the codecs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Program {
-    pub video: String,
-    pub audio: String,
+    pub video: &'static str,
+    pub audio: &'static str,
 }
 
-fn stream_codec(kind: u8, descriptors: &[u8]) -> Option<(bool, &'static str)> {
+impl Program {
+    /// Whether Apple's player can't show it as it is sent. HEVC plays there
+    /// only from another container.
+    pub fn needs_work(&self) -> bool {
+        let known = ["", "aac", "ac3", "eac3"].contains(&self.audio);
+        !self.video.is_empty() && (self.video != "h264" || !known)
+    }
+}
+
+/// Whether it is video, and the codec.
+fn codec(kind: u8, mut descriptors: &[u8]) -> Option<(bool, &'static str)> {
     Some(match kind {
         0x01 => (true, "mpeg1video"),
         0x02 => (true, "mpeg2video"),
@@ -103,23 +49,19 @@ fn stream_codec(kind: u8, descriptors: &[u8]) -> Option<(bool, &'static str)> {
         0x81 => (false, "ac3"),
         0x87 => (false, "eac3"),
         0x82 | 0x85 | 0x86 | 0x8a => (false, "dts"),
-        // Private data: DVB signals the codec in a descriptor.
+        // Private data: DVB says in a descriptor what it is.
         0x06 => {
-            let mut rest = descriptors;
             let mut found = None;
-            while rest.len() >= 2 {
-                let (tag, len) = (rest[0], rest[1] as usize);
-                let body = rest.get(2..2 + len)?;
+            while let [tag, length, rest @ ..] = descriptors {
+                let (body, rest) = rest.split_at_checked(*length as usize)?;
+                descriptors = rest;
                 found = match (tag, body) {
-                    (0x6a, _) => Some((false, "ac3")),
-                    (0x7a, _) => Some((false, "eac3")),
+                    (0x6a, _) | (0x05, b"AC-3") => Some((false, "ac3")),
+                    (0x7a, _) | (0x05, b"EAC3") => Some((false, "eac3")),
                     (0x7b, _) => Some((false, "dts")),
-                    (0x05, b"AC-3") => Some((false, "ac3")),
-                    (0x05, b"EAC3") => Some((false, "eac3")),
                     (0x05, b"HEVC") => Some((true, "hevc")),
                     _ => found,
                 };
-                rest = &rest[2 + len..];
             }
             found?
         }
@@ -127,402 +69,542 @@ fn stream_codec(kind: u8, descriptors: &[u8]) -> Option<(bool, &'static str)> {
     })
 }
 
-/// Incremental MPEG-TS PAT/PMT probe so chunked reads stay O(N).
+/// Looks for the two tables that name the codecs.
 #[derive(Default)]
-struct TsProbe {
-    start: Option<usize>,
-    cursor: usize,
-    map_pid: Option<u16>,
+struct Probe {
+    /// The next packet, once it is known where they begin.
+    at: Option<usize>,
+    /// Where the second table is.
+    map: Option<u16>,
     section: Vec<u8>,
     collecting: bool,
 }
 
-impl TsProbe {
+impl Probe {
+    /// `data` is everything since the beginning. Nothing until both tables
+    /// were seen, or if this is no transport stream.
     fn feed(&mut self, data: &[u8]) -> Option<Program> {
-        let start = match self.start {
-            Some(s) => s,
-            None => {
-                let s = (0..PACKET.min(data.len()))
-                    .find(|&offset| (0..5).all(|n| data.get(offset + n * PACKET) == Some(&0x47)))?;
-                self.start = Some(s);
-                self.cursor = s;
-                s
-            }
-        };
-        let _ = start;
-        while self.cursor + PACKET <= data.len() {
-            let packet = &data[self.cursor..self.cursor + PACKET];
-            self.cursor += PACKET;
-            if packet[0] != 0x47 {
-                continue;
-            }
-            let pid = ((packet[1] as u16 & 0x1f) << 8) | packet[2] as u16;
-            let starts = packet[1] & 0x40 != 0;
-            let mut payload = match (packet[3] >> 4) & 3 {
-                1 => &packet[4..],
-                3 => packet.get(5 + packet[4] as usize..)?,
-                _ => continue,
-            };
-            if pid != 0 && Some(pid) != self.map_pid {
-                continue;
-            }
-            if starts {
-                let pointer = *payload.first()? as usize;
-                payload = payload.get(1 + pointer..)?;
-                self.section.clear();
-                self.collecting = true;
-            } else if !self.collecting {
-                continue;
-            }
-            self.section.extend_from_slice(payload);
-            if self.section.len() < 3 {
-                continue;
-            }
-            let length = 3 + (((self.section[1] as usize & 0x0f) << 8) | self.section[2] as usize);
-            if self.section.len() < length {
-                continue;
-            }
-            self.collecting = false;
-            let table = &self.section[..length];
-            if pid == 0 && table[0] == 0x00 {
-                // Program association: (program number, map PID) pairs after an
-                // 8-byte header, before a 4-byte checksum. Program 0 is the NIT.
-                for entry in table.get(8..length.checked_sub(4)?)?.as_chunks::<4>().0 {
-                    if entry[0] != 0 || entry[1] != 0 {
-                        self.map_pid = Some(((entry[2] as u16 & 0x1f) << 8) | entry[3] as u16);
-                        break;
-                    }
-                }
-            } else if Some(pid) == self.map_pid && table[0] == 0x02 {
-                let info = ((*table.get(10)? as usize & 0x0f) << 8) | *table.get(11)? as usize;
-                let mut entries = table.get(12 + info..length.checked_sub(4)?)?;
-                let mut found = Program::default();
-                while entries.len() >= 5 {
-                    let size = ((entries[3] as usize & 0x0f) << 8) | entries[4] as usize;
-                    let descriptors = entries.get(5..5 + size)?;
-                    if let Some((video, codec)) = stream_codec(entries[0], descriptors) {
-                        let slot = if video {
-                            &mut found.video
-                        } else {
-                            &mut found.audio
-                        };
-                        if slot.is_empty() {
-                            *slot = codec.to_string();
-                        }
-                    }
-                    entries = &entries[5 + size..];
-                }
+        if self.at.is_none() {
+            let begins = |at: &usize| (0..5).all(|n| data.get(at + n * PACKET) == Some(&0x47));
+            self.at = (0..PACKET).find(begins);
+        }
+        let mut at = self.at?;
+        while let Some(packet) = data.get(at..at + PACKET) {
+            at += PACKET;
+            self.at = Some(at);
+            if let Some(found) = self.packet(packet) {
                 return Some(found);
             }
         }
         None
     }
+
+    fn packet(&mut self, packet: &[u8]) -> Option<Program> {
+        let id = (packet[1] as u16 & 0x1f) << 8 | packet[2] as u16;
+        if packet[0] != 0x47 || (id != 0 && Some(id) != self.map) {
+            return None;
+        }
+        let mut data = match packet[3] >> 4 & 3 {
+            1 => &packet[4..],
+            3 => packet.get(5 + packet[4] as usize..)?,
+            _ => return None,
+        };
+        if packet[1] & 0x40 != 0 {
+            data = data.get(1 + *data.first()? as usize..)?;
+            self.section.clear();
+            self.collecting = true;
+        }
+        if !self.collecting {
+            return None;
+        }
+        self.section.extend_from_slice(data);
+        let length =
+            3 + ((*self.section.get(1)? as usize & 0x0f) << 8 | *self.section.get(2)? as usize);
+        let table = self.section.get(..length)?;
+        self.collecting = false;
+        let end = length.checked_sub(4)?;
+        if id == 0 && table[0] == 0 {
+            let programs = table.get(8..end)?.as_chunks::<4>().0;
+            let first = programs.iter().find(|p| p[..2] != [0, 0])?;
+            self.map = Some((first[2] as u16 & 0x1f) << 8 | first[3] as u16);
+            return None;
+        }
+        if id == 0 || table[0] != 2 {
+            return None;
+        }
+        let about = (*table.get(10)? as usize & 0x0f) << 8 | *table.get(11)? as usize;
+        let mut streams = table.get(12 + about..end)?;
+        let mut found = Program::default();
+        while streams.len() >= 5 {
+            let size = (streams[3] as usize & 0x0f) << 8 | streams[4] as usize;
+            if let Some((video, codec)) = codec(streams[0], streams.get(5..5 + size)?) {
+                let place = if video {
+                    &mut found.video
+                } else {
+                    &mut found.audio
+                };
+                if place.is_empty() {
+                    *place = codec;
+                }
+            }
+            streams = &streams[5 + size..];
+        }
+        Some(found)
+    }
 }
 
-/// Reads the first program's map from transport-stream bytes. `None` until
-/// both tables have been seen in full, or if this is not a transport stream.
-#[cfg(test)]
-pub fn program(data: &[u8]) -> Option<Program> {
-    TsProbe::default().feed(data)
+// --- What the converter reads ---
+
+/// A request whose answer arrives a little ahead of its reader. The provider
+/// has to wait when that falls behind.
+#[derive(Default)]
+struct Pipe {
+    flow: Mutex<Flow>,
+    news: Condvar,
+    stop: AtomicBool,
+    /// The place in the file it was asked from.
+    from: i64,
 }
 
-async fn port() -> Result<u16> {
-    PORT.get_or_try_init(|| async {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-        tokio::spawn(async move {
-            loop {
-                if let Ok((socket, _)) = listener.accept().await {
-                    tokio::spawn(async move {
-                        let _ = serve(socket).await;
-                    });
+#[derive(Default)]
+struct Flow {
+    answer: Option<Answer>,
+    parts: VecDeque<Vec<u8>>,
+    size: usize,
+    /// Nothing more comes, for this reason.
+    over: Option<Result<()>>,
+}
+
+const AHEAD: usize = 8 << 20;
+
+impl Pipe {
+    fn open(url: &str, headers: &[String; 3], live: bool, from: i64) -> Arc<Pipe> {
+        let pipe = Arc::new(Pipe {
+            from,
+            ..Default::default()
+        });
+        let (own, url, headers) = (pipe.clone(), url.to_string(), headers.clone());
+        std::thread::spawn(move || {
+            let [referrer, agent, origin] = &headers;
+            let range = format!("bytes={from}-");
+            let all = [
+                ("Referer", &referrer[..]),
+                ("Origin", origin),
+                // Also from the start: the answer tells whether one can move
+                // about in a file.
+                ("Range", if live { "" } else { &range }),
+            ];
+            let request = Request {
+                agent,
+                headers: all.into_iter().filter(|h| !h.1.is_empty()).collect(),
+                exact: true,
+                limit: u64::MAX,
+                idle: 15,
+                stop: Some(&own.stop),
+                ..Request::new(&url)
+            };
+            let end = net::send(&request, &mut |answer, part| Ok(own.put(answer, part)));
+            let mut flow = own.flow();
+            if let Ok(answer) = &end {
+                flow.answer.get_or_insert_with(|| answer.clone());
+            }
+            flow.over = Some(end.map(|_| ()));
+            own.news.notify_all();
+        });
+        pipe
+    }
+
+    fn flow(&self) -> MutexGuard<'_, Flow> {
+        self.flow.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn put(&self, answer: &Answer, part: &[u8]) -> bool {
+        let mut flow = self.flow();
+        flow.answer.get_or_insert_with(|| answer.clone());
+        while flow.size > AHEAD && !self.stop.load(Relaxed) {
+            flow = self.wait(flow);
+        }
+        if !part.is_empty() {
+            flow.size += part.len();
+            flow.parts.push_back(part.to_vec());
+        }
+        self.news.notify_all();
+        answer.is_good() && !self.stop.load(Relaxed)
+    }
+
+    fn wait<'a>(&self, flow: MutexGuard<'a, Flow>) -> MutexGuard<'a, Flow> {
+        let wait = Duration::from_millis(100);
+        self.news
+            .wait_timeout(flow, wait)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+/// A live stream, which is taken up again when it breaks, or a file, in which
+/// one can move about.
+pub struct Source {
+    url: String,
+    headers: [String; 3],
+    live: bool,
+    pipe: Option<Arc<Pipe>>,
+    /// What came from it last, and how much of that is used.
+    part: (Vec<u8>, usize),
+    at: i64,
+    pub size: Option<i64>,
+    /// It can be read from any place.
+    pub can_seek: bool,
+    failures: u32,
+    /// Set when it broke off and didn't come back.
+    pub cut: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
+    /// It has to be known by then what it is.
+    pub until: Option<Instant>,
+}
+
+/// Enough for the tables even behind a long piece of video.
+const PROBE_BYTES: usize = 3 << 20;
+
+impl Source {
+    pub fn new(url: &str, headers: &[String; 3], live: bool, stop: Arc<AtomicBool>) -> Source {
+        Source {
+            url: url.into(),
+            headers: headers.clone(),
+            live,
+            pipe: None,
+            part: Default::default(),
+            at: 0,
+            size: None,
+            can_seek: false,
+            failures: 0,
+            cut: Default::default(),
+            stop,
+            until: None,
+        }
+    }
+
+    fn let_go(&mut self) {
+        self.part = Default::default();
+        if let Some(pipe) = self.pipe.take() {
+            pipe.stop.store(true, Relaxed);
+            pipe.news.notify_all();
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.stop.load(Relaxed) || self.until.is_some_and(|t| t < Instant::now())
+    }
+
+    /// Connects to a live stream and reads its codecs; nothing is known of
+    /// what is no transport stream. What was read comes again with
+    /// [`Source::read`].
+    pub fn look(&mut self) -> Result<Program> {
+        let pipe = self
+            .pipe
+            .insert(Pipe::open(&self.url, &self.headers, true, 0))
+            .clone();
+        let mut until = Instant::now() + Duration::from_secs(22);
+        let (mut probe, mut head) = (Probe::default(), vec![]);
+        let mut flow = pipe.flow();
+        loop {
+            if flow.answer.as_ref().is_some_and(|a| !a.is_good()) {
+                bail!(
+                    "HTTP status {}",
+                    flow.answer.as_ref().map_or(0, |a| a.status)
+                );
+            }
+            if head.is_empty() && !flow.parts.is_empty() {
+                until = Instant::now() + Duration::from_secs(8);
+            }
+            head.extend(std::mem::take(&mut flow.parts).into_iter().flatten());
+            flow.size = 0;
+            pipe.news.notify_all();
+            let found = probe.feed(&head);
+            let alien = probe.at.is_none() && head.len() >= 8 * PACKET;
+            let over = alien || flow.over.is_some() || Instant::now() > until;
+            if found.is_none() && !over && head.len() < PROBE_BYTES && !self.stop.load(Relaxed) {
+                flow = pipe.wait(flow);
+                continue;
+            }
+            if head.is_empty() {
+                let why = flow.over.take().and_then(Result::err);
+                return Err(why.unwrap_or_else(|| anyhow!("The server took too long")));
+            }
+            drop(flow);
+            self.part = (head, 0);
+            return Ok(found.unwrap_or_default());
+        }
+    }
+
+    /// Fills `to` with what comes next. Zero at the end, nothing when it can't
+    /// be read.
+    pub fn read(&mut self, to: &mut [u8]) -> Option<usize> {
+        loop {
+            if self.is_over() {
+                return None;
+            }
+            let left = &self.part.0[self.part.1..];
+            if !left.is_empty() {
+                let count = left.len().min(to.len());
+                to[..count].copy_from_slice(&left[..count]);
+                self.part.1 += count;
+                self.at += count as i64;
+                self.failures = 0;
+                return Some(count);
+            }
+            if self.size.is_some_and(|size| self.at >= size) {
+                return Some(0);
+            }
+            let Some(pipe) = self.pipe.clone() else {
+                // A film that began well is worth a minute.
+                let most = if self.live || self.at == 0 { 5 } else { 60 };
+                if self.failures >= most {
+                    self.cut.store(true, Relaxed);
+                    return None;
+                }
+                let until = Instant::now() + Duration::from_secs(self.failures.min(1).into());
+                while Instant::now() < until && !self.is_over() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let from = if self.live { 0 } else { self.at };
+                self.pipe = Some(Pipe::open(&self.url, &self.headers, self.live, from));
+                continue;
+            };
+            let mut flow = pipe.flow();
+            if let Some(answer) = flow.answer.as_ref().filter(|a| a.is_good() && !self.live) {
+                let total = answer
+                    .header("content-range")
+                    .and_then(|r| r.rsplit('/').next()?.parse().ok());
+                match answer.status {
+                    206 => (self.size, self.can_seek) = (total, true),
+                    // It begins at the beginning again.
+                    _ if pipe.from > 0 => {
+                        self.cut.store(true, Relaxed);
+                        return None;
+                    }
+                    _ => self.size = answer.length(),
+                }
+            }
+            if let Some(part) = flow.parts.pop_front() {
+                flow.size -= part.len();
+                pipe.news.notify_all();
+                self.part = (part, 0);
+            } else if let Some(end) = &flow.over {
+                let good = end.is_ok() && flow.answer.as_ref().is_some_and(|a| a.is_good());
+                drop(flow);
+                if good && !self.live && self.size.is_none() {
+                    return Some(0);
+                }
+                self.pipe = None;
+                self.failures += 1;
+            } else {
+                drop(pipe.wait(flow));
+            }
+        }
+    }
+
+    pub fn seek(&mut self, to: i64) {
+        // Reading on is quicker than asking anew.
+        let mut waste = [0; 1 << 14];
+        while (self.at + 1..self.at + (1 << 20)).contains(&to) && self.pipe.is_some() {
+            let count = (to - self.at).min(waste.len() as i64) as usize;
+            if self.read(&mut waste[..count]).is_none_or(|n| n == 0) {
+                break;
+            }
+        }
+        if to != self.at {
+            self.let_go();
+            self.at = to;
+        }
+    }
+}
+
+// --- What the player reads ---
+
+/// A folder that goes with the last one who uses it.
+pub struct Folder(pub PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub const PREFIX: &str = "brentv-";
+
+/// Removes what earlier runs left behind when they were ended.
+pub fn clear(temp: &Path) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path())
+                .or_else(|_| std::fs::remove_file(entry.path()));
+        }
+    }
+}
+
+/// What the file system calls a file, whatever its name.
+pub fn number(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())?
+            .ino(),
+    )
+}
+
+/// Lets this device alone read a folder, at an address nobody can guess.
+pub struct Server {
+    pub folder: Arc<Folder>,
+    port: u16,
+    token: String,
+    /// Also ends whoever fills the folder.
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Server {
+    pub fn new(temp: &Path, stop: Arc<AtomicBool>) -> Result<Server> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| anyhow!("No random numbers"))?;
+        let token = random.map(|b| format!("{b:02x}")).concat();
+        let folder = Arc::new(Folder(temp.join(format!("{PREFIX}{token}"))));
+        std::fs::create_dir_all(&folder.0)?;
+        let mut door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = door.local_addr()?.port();
+        let (own, name, end) = (folder.clone(), token.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !end.load(Relaxed) {
+                match door.accept() {
+                    Ok((guest, _)) => {
+                        let (own, name, end) = (own.clone(), name.clone(), end.clone());
+                        std::thread::spawn(move || serve(guest, &own.0, &name, &end));
+                    }
+                    // The system takes it from an app that sleeps.
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        if let Ok(new) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                            door = new;
+                        }
+                    }
                 }
             }
         });
-        anyhow::Ok(port)
-    })
-    .await
-    .copied()
-}
-
-/// Connects to the stream, identifies its codecs and registers a session.
-pub async fn open(request: RelayRequest) -> Result<RelayInfo> {
-    let directory = PathBuf::from(&request.directory);
-    if !directory.is_absolute() {
-        bail!("Invalid folder");
+        Ok(Server {
+            folder,
+            port,
+            token,
+            stop,
+        })
     }
-    // A file is fetched on demand, in whatever ranges its reader asks for.
-    let client = client(&request)?;
-    let mut input = None;
-    let mut found = Program::default();
-    if !request.seekable {
-        let mut response = connect(&client, &request, None).await?;
-        let mut head = Vec::new();
-        let mut probe = TsProbe::default();
-        let mut map = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        while map.is_none() && head.len() < PROBE_BYTES {
-            match tokio::time::timeout_at(deadline, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => head.extend_from_slice(&chunk),
-                _ => break,
-            }
-            map = probe.feed(&head);
-        }
-        found = map.unwrap_or_default();
-        input = Some((response, head));
-    }
-    tokio::fs::create_dir_all(&directory).await?;
-    let token = token()?;
-    let port = port().await?;
-    SESSIONS.lock().unwrap().insert(
-        token.clone(),
-        Arc::new(Session {
-            request,
-            directory,
-            client,
-            closed: tokio::sync::watch::Sender::new(false),
-            input: Mutex::new(input),
-        }),
-    );
-    Ok(RelayInfo {
-        token,
-        port: port as u32,
-        video: found.video,
-        audio: found.audio,
-    })
-}
 
-/// Ends a session: its provider connection closes and its files are refused.
-pub fn close(token: &str) {
-    if let Some(session) = SESSIONS.lock().unwrap().remove(token) {
-        session.closed.send_replace(true);
-        session.input.lock().unwrap().take();
+    pub fn url(&self, name: &str) -> String {
+        format!("http://127.0.0.1:{}/{}/{name}", self.port, self.token)
     }
 }
 
-async fn head(socket: &mut TcpStream, status: &str, kind: &str, extra: &str) -> Result<()> {
-    socket
-        .write_all(
-            format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}\r\n"
-            )
-            .as_bytes(),
-        )
-        .await?;
-    Ok(())
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+    }
 }
 
-async fn refuse(socket: &mut TcpStream, status: &str) -> Result<()> {
-    head(socket, status, "text/plain", "Content-Length: 0\r\n").await
-}
-
-async fn serve(mut socket: TcpStream) -> Result<()> {
-    let mut request = Vec::new();
-    let mut buffer = [0u8; 2048];
+fn serve(mut guest: TcpStream, folder: &Path, token: &str, stop: &AtomicBool) -> Result<()> {
+    guest.set_read_timeout(Some(Duration::from_secs(10)))?;
+    guest.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let (mut request, mut part) = (vec![], [0; 2048]);
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        let read =
-            tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buffer)).await??;
-        if read == 0 || request.len() > 16 * 1024 {
+        let count = guest.read(&mut part)?;
+        if count == 0 || request.len() > 16 << 10 {
             return Ok(());
         }
-        request.extend_from_slice(&buffer[..read]);
+        request.extend_from_slice(&part[..count]);
     }
-    let text = String::from_utf8_lossy(&request);
-    let mut lines = text.split("\r\n");
-    let mut first = lines.next().unwrap_or_default().split(' ');
-    let (method, path) = (
-        first.next().unwrap_or_default(),
-        first.next().unwrap_or_default(),
-    );
-    if method != "GET" && method != "HEAD" {
-        return refuse(&mut socket, "405 Method Not Allowed").await;
-    }
-    let path = path.split('?').next().unwrap_or_default();
-    let mut parts = path.trim_start_matches('/').splitn(2, '/');
-    let (token, name) = (
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default(),
-    );
-    let session = SESSIONS.lock().unwrap().get(token).cloned();
-    let Some(session) = session else {
-        return refuse(&mut socket, "404 Not Found").await;
+    let request = String::from_utf8_lossy(&request);
+    let mut lines = request.split("\r\n");
+    let mut words = lines.next().unwrap_or("").split(' ');
+    let (how, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let mut tell = |status: &str, more: &str| {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nConnection: close\r\n{more}\r\n"
+        );
+        guest.write_all(head.as_bytes())
     };
-    // One flat folder of generated files: no separators, no dot files.
-    if name.is_empty()
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return refuse(&mut socket, "404 Not Found").await;
+    if how != "GET" && how != "HEAD" {
+        return Ok(tell("405 Method Not Allowed", "Content-Length: 0\r\n")?);
     }
-    let range = lines.find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case("range")
-            .then(|| value.trim().to_string())
-    });
-    // Cancel even a stalled upstream read or connect when the player leaves.
-    let mut closed = session.closed.subscribe();
-    tokio::select! {
-        biased;
-        _ = closed.wait_for(|done| *done) => Ok(()),
-        result = send(&mut socket, &session, name, range, method == "HEAD") => result,
-    }
-}
-
-async fn send(
-    socket: &mut TcpStream,
-    session: &Session,
-    name: &str,
-    range: Option<String>,
-    head_only: bool,
-) -> Result<()> {
-    if session.request.seekable {
-        if name.starts_with("input.") {
-            return ranged(socket, session, range.as_deref(), head_only).await;
-        }
-    } else if name == "input.ts" {
-        if head_only {
-            return head(socket, "200 OK", "video/mp2t", "").await;
-        }
-        return input(socket, session).await;
-    }
-    let range = range.and_then(|value| {
-        let (from, to) = value.strip_prefix("bytes=")?.split_once('-')?;
-        Some((from.parse::<u64>().ok()?, to.parse::<u64>().ok()))
-    });
-    file(
-        socket,
-        &session.directory.join(name),
-        name,
-        range,
-        head_only,
-    )
-    .await
-}
-
-async fn file(
-    socket: &mut TcpStream,
-    path: &Path,
-    name: &str,
-    range: Option<(u64, Option<u64>)>,
-    head_only: bool,
-) -> Result<()> {
-    let Ok(mut source) = tokio::fs::File::open(path).await else {
-        return refuse(socket, "404 Not Found").await;
+    let path = path
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .strip_prefix('/')
+        .unwrap_or("");
+    let name = path
+        .strip_prefix(token)
+        .and_then(|p| p.strip_prefix('/'))
+        .unwrap_or("");
+    // One flat folder: nothing leads out of it.
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    let fine = !name.starts_with('.') && !name.is_empty() && name.bytes().all(plain);
+    let file = std::fs::File::open(folder.join(name)).ok().filter(|_| fine);
+    let Some(mut file) = file else {
+        return Ok(tell("404 Not Found", "Content-Length: 0\r\n")?);
     };
-    let size = source.metadata().await?.len();
     let kind = match name.rsplit('.').next() {
         Some("m3u8") => "application/vnd.apple.mpegurl",
         Some("mp4" | "m4s") => "video/mp4",
-        Some("ts") => "video/mp2t",
         _ => "application/octet-stream",
     };
-    let (from, to, status) = match range {
-        Some((from, to)) if from < size && to.is_none_or(|end| end >= from) => (
-            from,
-            to.unwrap_or(size - 1).min(size - 1),
-            "206 Partial Content",
-        ),
+    let range = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let (from, to) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+        let fits = name.eq_ignore_ascii_case("range");
+        fits.then_some((from.parse::<u64>().ok()?, to.parse::<u64>().ok()))
+    });
+    let size = file.metadata()?.len();
+    let (from, to) = match range {
+        Some((from, to)) if from < size && to.is_none_or(|to| to >= from) => {
+            (from, to.map_or(size, |to| (to + 1).min(size)))
+        }
         Some(_) => {
-            return head(
-                socket,
-                "416 Range Not Satisfiable",
-                kind,
-                &format!("Content-Range: bytes */{size}\r\nContent-Length: 0\r\n"),
-            )
-            .await;
+            let more = format!("Content-Range: bytes */{size}\r\nContent-Length: 0\r\n");
+            return Ok(tell("416 Range Not Satisfiable", &more)?);
         }
-        None => (0, size.saturating_sub(1), "200 OK"),
+        None => (0, size),
     };
-    let length = if size == 0 { 0 } else { to + 1 - from };
-    let mut extra = format!("Accept-Ranges: bytes\r\nContent-Length: {length}\r\n");
+    let mut more = format!(
+        "Content-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
+        to - from
+    );
     if range.is_some() {
-        extra += &format!("Content-Range: bytes {from}-{to}/{size}\r\n");
+        more += &format!("Content-Range: bytes {from}-{}/{size}\r\n", to - 1);
     }
-    head(socket, status, kind, &extra).await?;
-    if head_only || length == 0 {
+    tell(
+        if range.is_some() {
+            "206 Partial Content"
+        } else {
+            "200 OK"
+        },
+        &more,
+    )?;
+    if how == "HEAD" {
         return Ok(());
     }
-    source.seek(std::io::SeekFrom::Start(from)).await?;
-    tokio::io::copy(&mut source.take(length), socket).await?;
-    Ok(())
-}
-
-/// Passes one request for a file through to the provider, range and all, so
-/// a reader without TLS can seek in it.
-async fn ranged(
-    socket: &mut TcpStream,
-    session: &Session,
-    range: Option<&str>,
-    head_only: bool,
-) -> Result<()> {
-    let Ok(mut response) = connect(&session.client, &session.request, range).await else {
-        return refuse(socket, "502 Bad Gateway").await;
-    };
-    let status = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        "206 Partial Content"
-    } else {
-        "200 OK"
-    };
-    let mut extra = String::from("Accept-Ranges: bytes\r\n");
-    for name in [
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::CONTENT_RANGE,
-    ] {
-        if let Some(value) = response.headers().get(&name).and_then(|v| v.to_str().ok()) {
-            extra += &format!("{name}: {value}\r\n");
+    file.seek(SeekFrom::Start(from))?;
+    let (mut left, mut part) = (to - from, vec![0; 64 << 10]);
+    while left > 0 && !stop.load(Relaxed) {
+        let count = file.read(&mut part)?.min(left as usize);
+        if count == 0 {
+            break;
         }
-    }
-    head(socket, status, "application/octet-stream", &extra).await?;
-    if head_only {
-        return Ok(());
-    }
-    while !*session.closed.borrow() {
-        match response.chunk().await {
-            Ok(Some(chunk)) => socket.write_all(&chunk).await?,
-            _ => break,
-        }
-    }
-    Ok(())
-}
-
-/// Streams the provider's bytes until the reader leaves or the session ends.
-/// A dropped provider connection is replaced, so a live stream keeps going.
-async fn input(socket: &mut TcpStream, session: &Session) -> Result<()> {
-    head(socket, "200 OK", "video/mp2t", "").await?;
-    let taken = session.input.lock().unwrap().take();
-    let (mut response, buffered) = match taken {
-        Some((response, buffered)) => (Some(response), buffered),
-        None => (None, Vec::new()),
-    };
-    socket.write_all(&buffered).await?;
-    let mut failures = 0;
-    while !*session.closed.borrow() {
-        let Some(current) = response.as_mut() else {
-            if failures >= 5 {
-                break;
-            }
-            if failures > 0 {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            match connect(&session.client, &session.request, None).await {
-                Ok(next) => response = Some(next),
-                Err(_) => failures += 1,
-            }
-            continue;
-        };
-        match current.chunk().await {
-            Ok(Some(chunk)) => {
-                failures = 0;
-                socket.write_all(&chunk).await?;
-            }
-            // The provider ended or dropped the stream: connect again.
-            Ok(None) | Err(_) => {
-                response = None;
-                failures += 1;
-            }
-        }
+        guest.write_all(&part[..count])?;
+        left -= count as u64;
     }
     Ok(())
 }
@@ -531,361 +613,236 @@ async fn input(socket: &mut TcpStream, session: &Session) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The relay's listener lives on the runtime that first used it, so the
-    /// tests that reach it share one, as the app does.
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> =
-        LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
-
-    /// One transport packet carrying a complete table section.
-    fn packet(pid: u16, section: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10, 0x00];
-        out.extend_from_slice(section);
+    /// One packet with a whole table in it.
+    fn packet(id: u16, table: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x47, 0x40 | (id >> 8) as u8, id as u8, 0x10, 0];
+        out.extend_from_slice(table);
         out.resize(PACKET, 0xff);
         out
     }
 
-    fn association(map_pid: u16) -> Vec<u8> {
-        let mut body = vec![0x00, 0xb0, 13, 0, 1, 0xc1, 0, 0];
-        body.extend_from_slice(&[0, 1, 0xe0 | (map_pid >> 8) as u8, map_pid as u8]);
-        body.extend_from_slice(&[0; 4]);
-        packet(0, &body)
-    }
-
-    fn map(pid: u16, streams: &[(u8, &[u8])]) -> Vec<u8> {
-        let mut entries = Vec::new();
-        for (index, (kind, descriptors)) in streams.iter().enumerate() {
-            entries.extend_from_slice(&[*kind, 0xe1, index as u8, 0xf0, descriptors.len() as u8]);
-            entries.extend_from_slice(descriptors);
-        }
-        let length = 9 + entries.len() + 4;
-        let mut body = vec![0x02, 0xb0 | (length >> 8) as u8, length as u8];
-        body.extend_from_slice(&[0, 1, 0xc1, 0, 0, 0xe1, 0x00, 0xf0, 0x00]);
-        body.extend_from_slice(&entries);
-        body.extend_from_slice(&[0; 4]);
-        packet(pid, &body)
-    }
-
     fn stream(streams: &[(u8, &[u8])]) -> Vec<u8> {
-        let filler = packet(0x100, &[0; 20]);
-        // Junk before the first packet, as when joining a stream midway.
-        let mut out = vec![0x12, 0x47, 0x00];
-        for _ in 0..6 {
-            out.extend_from_slice(&filler);
+        let mut entries = vec![];
+        for (i, (kind, about)) in streams.iter().enumerate() {
+            entries.extend_from_slice(&[*kind, 0xe1, i as u8, 0xf0, about.len() as u8]);
+            entries.extend_from_slice(about);
         }
-        out.extend_from_slice(&association(0x1000));
-        out.extend_from_slice(&filler);
-        out.extend_from_slice(&map(0x1000, streams));
-        for _ in 0..6 {
-            out.extend_from_slice(&filler);
-        }
-        out
+        let length = 13 + entries.len();
+        let mut map = vec![
+            2,
+            0xb0 | (length >> 8) as u8,
+            length as u8,
+            0,
+            1,
+            0xc1,
+            0,
+            0,
+            0xe1,
+            0,
+            0xf0,
+            0,
+        ];
+        map.extend_from_slice(&entries);
+        map.extend_from_slice(&[0; 4]);
+        let list = packet(
+            0,
+            &[0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0, 0, 0, 0, 0],
+        );
+        let other = packet(0x100, &[0; 20]).repeat(6);
+        // Joined in the middle of a packet.
+        [
+            &[0x12, 0x47, 0][..],
+            &other,
+            &list,
+            &other,
+            &packet(0x1000, &map),
+            &other,
+        ]
+        .concat()
     }
 
     #[test]
-    fn program_map_names_the_codecs() {
+    fn the_tables_name_the_codecs() {
         let codecs = |streams: &[(u8, &[u8])]| {
-            let found = program(&stream(streams)).unwrap();
-            (found.video, found.audio)
+            let (all, mut probe) = (stream(streams), Probe::default());
+            // It arrives in pieces.
+            let found = (0..=all.len())
+                .step_by(100)
+                .chain([all.len()])
+                .find_map(|n| probe.feed(&all[..n]));
+            found.map(|p| (p.video, p.audio, p.needs_work()))
         };
         assert_eq!(
             codecs(&[(0x1b, &[]), (0x0f, &[])]),
-            ("h264".into(), "aac".into())
+            Some(("h264", "aac", false))
         );
         assert_eq!(
             codecs(&[(0x24, &[]), (0x0f, &[])]),
-            ("hevc".into(), "aac".into())
+            Some(("hevc", "aac", true))
         );
         assert_eq!(
             codecs(&[(0x02, &[]), (0x03, &[])]),
-            ("mpeg2video".into(), "mp2".into())
+            Some(("mpeg2video", "mp2", true))
         );
-        // DVB carries AC-3 as private data named by a descriptor; the first
-        // audio stream wins and unknown streams are ignored.
+        assert_eq!(codecs(&[(0x0f, &[])]), Some(("", "aac", false)));
+        let dvb: &[(u8, &[u8])] = &[
+            (0x1b, &[]),
+            (0x05, &[]),
+            (0x06, &[0x0a, 1, 0, 0x6a, 1, 0]),
+            (0x0f, &[]),
+        ];
+        assert_eq!(codecs(dvb), Some(("h264", "ac3", false)));
+        assert_eq!(Probe::default().feed(b"#EXTM3U\n#EXT-X-VERSION:3\n"), None);
         assert_eq!(
-            codecs(&[
-                (0x1b, &[]),
-                (0x05, &[]),
-                (0x06, &[0x0a, 1, 0, 0x6a, 1, 0]),
-                (0x0f, &[])
-            ]),
-            ("h264".into(), "ac3".into())
+            Probe::default().feed(&stream(&[(0x24, &[])])[..3 + PACKET * 8]),
+            None
         );
-        assert_eq!(codecs(&[(0x0f, &[])]), (String::new(), "aac".into()));
-        // Not a transport stream, and a stream cut before its map.
-        assert_eq!(program(b"#EXTM3U\n#EXT-X-VERSION:3\n"), None);
-        let whole = stream(&[(0x24, &[])]);
-        assert_eq!(program(&whole[..3 + PACKET * 8]), None);
     }
 
-    async fn get(port: u32, path: &str, range: Option<&str>) -> (String, Vec<u8>) {
-        let mut socket = TcpStream::connect(("127.0.0.1", port as u16))
-            .await
-            .unwrap();
-        let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
-        socket
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n{range}\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut all = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut all)).await;
-        let split = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    fn ask(address: &str, how: &str, range: &str) -> (String, Vec<u8>) {
+        let rest = address.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut to = TcpStream::connect(host).unwrap();
+        write!(to, "{how} /{path} HTTP/1.1\r\n{range}\r\n").unwrap();
+        let mut all = vec![];
+        to.read_to_end(&mut all).unwrap();
+        let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         (
-            String::from_utf8_lossy(&all[..split]).into_owned(),
-            all[split + 4..].to_vec(),
+            String::from_utf8_lossy(&all[..end]).into(),
+            all[end + 4..].into(),
         )
     }
 
     #[test]
-    fn closing_a_session_interrupts_a_stalled_provider() {
-        RUNTIME.block_on(async {
-            let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let info = open(RelayRequest {
-                url: format!("http://{}/movie.mp4", provider.local_addr().unwrap()),
-                directory: dir.path().to_string_lossy().into_owned(),
-                seekable: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-            let path = format!("/{}/input.mp4", info.token);
-            let mut reader = TcpStream::connect(("127.0.0.1", info.port as u16))
-                .await
-                .unwrap();
-            reader
-                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(3), provider.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut buf = [0; 4096];
-            assert!(upstream.read(&mut buf).await.unwrap() > 0);
-            upstream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\na")
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                let mut data = Vec::new();
-                while !data.ends_with(b"\r\n\r\na") {
-                    let count = reader.read(&mut buf).await.unwrap();
-                    assert!(count > 0);
-                    data.extend_from_slice(&buf[..count]);
-                }
-            })
-            .await
-            .unwrap();
-            close(&info.token);
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                upstream.read_to_end(&mut Vec::new()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
-        });
-    }
-
-    #[test]
-    fn relays_one_connection_then_reconnects_and_serves_only_its_folder() {
-        RUNTIME.block_on(relays_one_connection_then_reconnects_and_serves_only_its_folder_body());
-    }
-
-    async fn relays_one_connection_then_reconnects_and_serves_only_its_folder_body() {
-        // A provider that sends the stream once per connection, then hangs up.
-        let data = stream(&[(0x24, &[]), (0x0f, &[])]);
-        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/live/u/p/1.ts", provider.local_addr().unwrap());
-        let connections = Arc::new(Mutex::new(Vec::new()));
-        let (log, body) = (connections.clone(), data.clone());
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = provider.accept().await.unwrap();
-                let (log, body) = (log.clone(), body.clone());
-                tokio::spawn(async move {
-                    let mut request = vec![0u8; 4096];
-                    let read = socket.read(&mut request).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
-                    let count = {
-                        let mut log = log.lock().unwrap();
-                        log.push(text.contains("user-agent: brentv-test"));
-                        log.len()
-                    };
-                    let _ = socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                        .await;
-                    let _ = socket.write_all(&body).await;
-                    if count >= 2 {
-                        // Stay open so the relay has no reason to dial again.
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                    }
-                });
-            }
-        });
-        let folder = tempfile::tempdir().unwrap();
-        let info = open(RelayRequest {
-            url,
-            user_agent: Some("brentv-test".into()),
-            directory: folder.path().join("live").to_string_lossy().into_owned(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        assert_eq!((info.video.as_str(), info.audio.as_str()), ("hevc", "aac"));
-        assert_eq!(info.token.len(), 32);
-
-        // The probed bytes are replayed, then the second connection follows.
-        let (head, body) = get(info.port, &format!("/{}/input.ts", info.token), None).await;
-        assert!(head.starts_with("HTTP/1.1 200"));
-        assert_eq!(body, [data.clone(), data.clone()].concat());
-        assert_eq!(*connections.lock().unwrap(), [true, true]);
-
-        let live = folder.path().join("live");
-        std::fs::write(live.join("live.m3u8"), "#EXTM3U\n").unwrap();
-        std::fs::write(live.join("seg1.m4s"), b"0123456789").unwrap();
-        std::fs::write(folder.path().join("secret.txt"), "no").unwrap();
-        let (head, body) = get(info.port, &format!("/{}/live.m3u8", info.token), None).await;
-        assert!(head.contains("application/vnd.apple.mpegurl") && body == b"#EXTM3U\n");
-        let (head, body) = get(
-            info.port,
-            &format!("/{}/seg1.m4s", info.token),
-            Some("bytes=2-5"),
-        )
-        .await;
-        assert!(head.starts_with("HTTP/1.1 206") && head.contains("bytes 2-5/10"));
-        assert_eq!(body, b"2345");
-        let (head, body) = get(
-            info.port,
-            &format!("/{}/seg1.m4s", info.token),
-            Some("bytes=5-2"),
-        )
-        .await;
-        assert!(head.starts_with("HTTP/1.1 416") && body.is_empty());
-        for path in [
-            format!("/{}/../secret.txt", info.token),
-            format!("/{}/..%2Fsecret.txt", info.token),
-            format!("/{}/missing.m4s", info.token),
-            "/00000000000000000000000000000000/live.m3u8".to_string(),
-        ] {
-            assert!(
-                get(info.port, &path, None)
-                    .await
-                    .0
-                    .starts_with("HTTP/1.1 404"),
-                "{path}"
-            );
-        }
-        close(&info.token);
-        let (head, _) = get(info.port, &format!("/{}/live.m3u8", info.token), None).await;
-        assert!(head.starts_with("HTTP/1.1 404"));
-    }
-
-    #[test]
-    fn a_dead_channel_is_an_error_and_a_playlist_has_no_codecs() {
-        RUNTIME.block_on(a_dead_channel_is_an_error_and_a_playlist_has_no_codecs_body());
-    }
-
-    async fn a_dead_channel_is_an_error_and_a_playlist_has_no_codecs_body() {
-        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = provider.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = provider.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut request = vec![0u8; 4096];
-                    let read = socket.read(&mut request).await.unwrap_or(0);
-                    let dead = String::from_utf8_lossy(&request[..read]).contains("/dead.ts");
-                    let reply: &[u8] = if dead {
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    } else {
-                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n#EXTM3U\n#EXTINF:2,\nseg.ts\n"
-                    };
-                    let _ = socket.write_all(reply).await;
-                });
-            }
-        });
-        let folder = tempfile::tempdir().unwrap();
-        let request = |name: &str| RelayRequest {
-            url: format!("http://{address}/{name}"),
-            directory: folder.path().to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        assert!(open(request("dead.ts")).await.is_err());
-        let info = open(request("list.m3u8")).await.unwrap();
-        assert_eq!((info.video.as_str(), info.audio.as_str()), ("", ""));
-        close(&info.token);
-    }
-
-    #[test]
-    fn a_file_is_fetched_on_demand_with_the_readers_ranges() {
-        RUNTIME.block_on(a_file_is_fetched_on_demand_with_the_readers_ranges_body());
-    }
-
-    async fn a_file_is_fetched_on_demand_with_the_readers_ranges_body() {
-        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = provider.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = provider.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut request = vec![0u8; 4096];
-                    let read = socket.read(&mut request).await.unwrap_or(0);
-                    let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
-                    let reply = if text.contains("range: bytes=4-") {
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nConnection: close\r\n\r\n456789"
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
-                    };
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        let folder = tempfile::tempdir().unwrap();
-        let info = open(RelayRequest {
-            url: format!("http://{address}/movie/u/p/1.mkv"),
-            directory: folder.path().to_string_lossy().into_owned(),
-            seekable: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let path = format!("/{}/input.mkv", info.token);
-        let (head, body) = get(info.port, &path, None).await;
-        assert!(
-            head.starts_with("HTTP/1.1 200") && head.to_lowercase().contains("content-length: 10")
-        );
+    fn a_folder_is_served_and_nothing_else() {
+        let temp = std::env::temp_dir();
+        let server = Server::new(&temp, Default::default()).unwrap();
+        let folder = server.folder.0.clone();
+        std::fs::write(folder.join("live.m3u8"), "0123456789").unwrap();
+        let (head, body) = ask(&server.url("live.m3u8"), "GET", "");
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("mpegurl"));
         assert_eq!(body, b"0123456789");
-        let (head, body) = get(info.port, &path, Some("bytes=4-")).await;
-        assert!(head.starts_with("HTTP/1.1 206") && head.to_lowercase().contains("bytes 4-9/10"));
-        assert_eq!(body, b"456789");
-        close(&info.token);
+        let (head, body) = ask(&server.url("live.m3u8"), "GET", "range: bytes=2-4\r\n");
+        assert!(head.starts_with("HTTP/1.1 206") && head.contains("bytes 2-4/10"));
+        assert_eq!(body, b"234");
+        assert_eq!(
+            ask(&server.url("live.m3u8"), "GET", "Range: bytes=7-\r\n").1,
+            b"789"
+        );
+        assert!(
+            ask(&server.url("live.m3u8"), "GET", "Range: bytes=10-\r\n")
+                .0
+                .contains(" 416 ")
+        );
+        assert_eq!(ask(&server.url("live.m3u8"), "HEAD", "").1, b"");
+        for name in ["../live.m3u8", ".", "a/b", "missing", ""] {
+            assert!(
+                ask(&server.url(name), "GET", "").0.contains(" 404 "),
+                "{name}"
+            );
+        }
+        assert!(
+            ask(
+                &server.url("live.m3u8").replace(&server.token, "0"),
+                "GET",
+                ""
+            )
+            .0
+            .contains(" 404 ")
+        );
+        assert!(
+            ask(&server.url("live.m3u8"), "POST", "")
+                .0
+                .contains(" 405 ")
+        );
+        drop(server);
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!folder.exists());
+    }
+
+    type Answer = Box<dyn Fn(&str) -> Vec<u8> + Send>;
+
+    /// Answers requests one after the other with what `answer` makes of them,
+    /// and closes the connection.
+    fn provider(answers: Vec<Answer>) -> String {
+        let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = format!("http://{}/film.mkv", door.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut guest, _) = door.accept().unwrap();
+                let mut request = [0; 4096];
+                let count = guest.read(&mut request).unwrap();
+                let _ = guest.write_all(&answer(&String::from_utf8_lossy(&request[..count])));
+            }
+        });
+        address
+    }
+
+    fn part(film: &[u8], from: usize, to: usize) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n",
+            film.len() - from,
+            film.len() - 1,
+            film.len(),
+        );
+        [head.as_bytes(), &film[from..to]].concat()
     }
 
     #[test]
-    fn incremental_probe_matches_chunked() {
-        let data = stream(&[(0x24, &[]), (0x0f, &[])]);
-        let expected = program(&data).unwrap();
-        for chunk_size in [1usize, 7, 100, 188, 500] {
-            let mut probe = TsProbe::default();
-            let mut buf = Vec::new();
-            let mut found = None;
-            for chunk in data.chunks(chunk_size) {
-                buf.extend_from_slice(chunk);
-                if let Some(p) = probe.feed(&buf) {
-                    found = Some(p);
-                    break;
-                }
-            }
-            assert_eq!(
-                found,
-                Some(Program {
-                    video: expected.video.clone(),
-                    audio: expected.audio.clone()
-                }),
-                "chunk_size={chunk_size}"
-            );
+    fn a_film_is_read_on_after_a_break_and_from_other_places() {
+        let film: Vec<u8> = (0..3_000_000u32).map(|n| (n / 7) as u8).collect();
+        let (a, b, c) = (film.clone(), film.clone(), film.clone());
+        let url = provider(vec![
+            Box::new(move |_| {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", a.len());
+                [head.as_bytes(), &a[..1_000_000]].concat()
+            }),
+            Box::new(move |request| {
+                assert!(request.contains("Range: bytes=1000000-"));
+                part(&b, 1_000_000, b.len())
+            }),
+            Box::new(move |request| {
+                assert!(request.contains("Range: bytes=10-"));
+                part(&c, 10, c.len())
+            }),
+        ]);
+        let mut source = Source::new(&url, &Default::default(), false, Default::default());
+        let mut all = vec![];
+        let mut part = vec![0; 100_000];
+        while let Some(count) = source.read(&mut part).filter(|n| *n > 0) {
+            all.extend_from_slice(&part[..count]);
         }
+        assert!(all == film);
+        assert_eq!(source.size, Some(3_000_000));
+        source.seek(10);
+        assert_eq!(source.read(&mut part[..5]), Some(5));
+        // Near enough to read on.
+        source.seek(1000);
+        let count = source.read(&mut part).unwrap();
+        assert!(count > 0 && part[..count] == film[1000..1000 + count]);
+    }
+
+    #[test]
+    fn a_live_stream_is_taken_up_again() {
+        let all = stream(&[(0x24, &[]), (0x0f, &[])]);
+        let (a, b) = (all.clone(), all.clone());
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let url = provider(vec![
+            Box::new(move |_| [head, &a[..]].concat()),
+            Box::new(move |_| [head, &b[..]].concat()),
+            Box::new(|_| b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()),
+        ]);
+        let mut source = Source::new(&url, &Default::default(), true, Default::default());
+        assert!(source.look().unwrap().needs_work());
+        let (mut got, mut part) = (vec![], [0; 1000]);
+        while got.len() < all.len() * 2 {
+            let count = source.read(&mut part).unwrap();
+            got.extend_from_slice(&part[..count]);
+        }
+        assert!(got == [&all[..], &all].concat());
+        let mut other = Source::new(&url, &Default::default(), true, Default::default());
+        assert_eq!(other.look().unwrap_err().to_string(), "HTTP status 404");
     }
 }
