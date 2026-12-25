@@ -220,7 +220,7 @@ threads, so only storage differs.
    a damaged `catalog.sqlite` too, where the damage is noticed.) A new format
    needs no migration either: the next refresh writes it.
 3. **SQLite alone would miss what 1.1 is for.** An import of 160,000 entries
-   would be 4 times as quick as in 1.0 instead of 30 times, and the real library
+   would be 4 times as quick as in 1.0 instead of 20 times, and the real library
    a quarter of 1.0's size instead of an eighth.
 4. **They don't get in each other's way.** An import locks nothing that the
    person's changes wait for.
