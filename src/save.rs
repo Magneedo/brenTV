@@ -601,6 +601,17 @@ mod tests {
         }
     }
 
+    /// The disk loses all but the first page while the database is open. A
+    /// change by somebody else has SQLite read it again.
+    fn spoil(folder: &Folder) {
+        let other = Db::open(&folder.file(), Mode::Write).unwrap();
+        let change = "PRAGMA user_version = 1; PRAGMA wal_checkpoint(TRUNCATE)";
+        other.run(change).unwrap();
+        let mut file = std::fs::read(folder.file()).unwrap();
+        file[4096..].fill(0x5a);
+        std::fs::write(folder.file(), &file).unwrap();
+    }
+
     /// Overwrites the file and drops the log of changes.
     fn damage(folder: &Folder) {
         let size = folder.file().metadata().unwrap().len() as usize;
@@ -707,14 +718,7 @@ mod tests {
             folder.0.join(COPY).exists(),
             "copied after the first change"
         );
-        {
-            let save = store.save.as_ref().unwrap().lock().unwrap();
-            save.db.run("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-            let mut file = std::fs::read(folder.file()).unwrap();
-            file[4096..].fill(0x5a);
-            std::fs::write(folder.file(), &file).unwrap();
-            save.db.run("PRAGMA shrink_memory").unwrap();
-        }
+        spoil(&folder);
         store.state.next = 9;
         // Its file stays: nothing says yet that it is not needed.
         let kept = folder.0.join("original.ts");
@@ -761,12 +765,7 @@ mod tests {
         let mut save = Save::open(&folder.0).unwrap().save;
         let many: Vec<Mark> = (0..500).map(|i| mark(1, &format!("0:{i}"), i)).collect();
         write(&mut save, many.clone());
-        save.db.run("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-        // The disk forgets all but the first page, and SQLite the rest.
-        let mut file = std::fs::read(folder.file()).unwrap();
-        file[4096..].fill(0x5a);
-        std::fs::write(folder.file(), &file).unwrap();
-        save.db.run("PRAGMA shrink_memory").unwrap();
+        spoil(&folder);
         let one = Changes {
             marks: vec![mark(1, "0:250", 7)],
             ..Default::default()
