@@ -719,24 +719,26 @@ mod tests {
     #[test]
     fn what_was_not_finished_is_not_taken() {
         let (folder, db) = old("unfinished");
-        // Too much for the memory it may use, so it is in the file already.
+        let path = folder.join(FILE);
+        // What is kept counts from the first moment if nothing waits for the
+        // disk. The power fails when all is written and it is still there.
         db.run(
-            "PRAGMA journal_mode = DELETE; PRAGMA cache_size = 5; BEGIN;
-            UPDATE channels SET name = 'Unfinished';
-            INSERT INTO settings (key, value) VALUES ('much', hex(randomblob(200000)))",
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; BEGIN;
+            UPDATE channels SET name = 'Unfinished'",
         )
         .unwrap();
+        let kept = std::fs::read(with(&path, "-journal")).unwrap();
+        db.run("COMMIT").unwrap();
+        drop(db);
+        std::fs::write(with(&path, "-journal"), kept).unwrap();
         let before = files(&folder);
-        let names: Vec<_> = before.iter().map(|(path, _)| path.clone()).collect();
-        let path = folder.join(FILE);
-        assert_eq!(names, [path.clone(), with(&path, "-journal")]);
+        assert_eq!(before.len(), 2);
         let unfinished = |bytes: &[u8]| bytes.windows(10).any(|w| w == b"Unfinished");
         assert!(unfinished(&before[0].1));
         std::fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
         let store = crate::store::Store::open(&folder);
         assert_eq!(store.broken, None);
         assert!(files(&folder) == before);
-        drop(db);
         for file in std::fs::read_dir(&folder).unwrap() {
             let path = file.unwrap().path();
             let own = path.to_string_lossy().contains("db_rust") || path.is_dir();
