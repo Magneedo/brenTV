@@ -4,9 +4,9 @@
 //! or a power failure all of it is there, or nothing. A copy of the last day
 //! stands beside the database, for when the disk itself fails.
 
-use std::fs::{File, copy, rename};
+use std::fs::{File, Permissions, copy, rename};
 use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,8 @@ impl Save {
 
     fn connect(folder: &Path) -> Result<Save> {
         let path = folder.join(FILE);
+        // A new iPhone app has none.
+        std::fs::create_dir_all(folder)?;
         // It has passwords in it.
         create(&path).context("It cannot be written")?;
         let open = |first: &str| {
@@ -261,10 +263,11 @@ impl Save {
         }
         let new = self.folder.join("state.new");
         let _ = std::fs::remove_file(&new);
-        create(&new)?;
         let name = new.to_string_lossy();
         let copy = self.db.prepare("VACUUM INTO ?")?;
         copy.run(&[name[..].into()])?;
+        // Nobody else gets into the folder, but the file may be taken elsewhere.
+        std::fs::set_permissions(&new, Permissions::from_mode(0o600))?;
         File::open(&new)?.sync_all()?;
         rename(&new, &path)?;
         Ok(())
@@ -366,7 +369,6 @@ mod tests {
             let name = format!("brentv-save-{name}-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
             Folder(path)
         }
 
@@ -591,9 +593,10 @@ mod tests {
         let state = Save::open(&folder.0).unwrap().state.unwrap();
         assert_eq!((state.marks.len(), state.next, &state.seen[..]), (1, 2, ""));
         // Nobody else can read the passwords in it.
-        use std::os::unix::fs::PermissionsExt;
-        for end in ["", "-wal"] {
-            let file = folder.0.join(format!("{FILE}{end}"));
+        save.back_up().unwrap();
+        let wal = format!("{FILE}-wal");
+        for file in [FILE, &wal, COPY] {
+            let file = folder.0.join(file);
             assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
     }
