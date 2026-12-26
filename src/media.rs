@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use crate::net::{self, Answer, REDIRECT_BLOCKED, Request};
+use crate::net::{self, Answer, REDIRECT_BLOCKED, Request, Trouble};
 use crate::state::{Episode, Media, NO_SEASON, Recorded, Recording, Source, SourceKind};
 use crate::util::{hash, local, with_query};
 
@@ -155,6 +155,8 @@ pub fn free_space(folder: &Path) -> Result<i64> {
 pub struct Progress {
     pub bytes: AtomicI64,
     pub total: AtomicI64,
+    /// Where it went on from; 0 if the file came from its beginning.
+    pub from: AtomicI64,
     pub stop: Arc<AtomicBool>,
     /// What tells this state of the file from others: ETag and date.
     pub seen: Mutex<(Option<String>, Option<String>)>,
@@ -187,8 +189,11 @@ pub enum End {
     Stopped,
     /// Trying again doesn't help.
     Failed(String),
-    /// It may work later.
+    /// It may work later, but that is not likely: the server refuses the login
+    /// or doesn't have the file, or the disk makes trouble.
     Broken(String),
+    /// The connection or the server failed, which passes.
+    Lost(String),
 }
 
 /// `bytes START-END/TOTAL`
@@ -281,6 +286,7 @@ impl Transfer {
         progress.set(0, self.total, self.seen());
         for _ in 0..2 {
             match self.once(progress) {
+                Ok(Some(End::Lost(_))) if progress.stop.load(Relaxed) => return End::Stopped,
                 Ok(Some(end)) => return end,
                 Ok(None) => {
                     // From the start: it is another file, or unknown.
@@ -291,6 +297,7 @@ impl Transfer {
                 }
                 Err(_) if progress.stop.load(Relaxed) => return End::Stopped,
                 Err(e) if e.to_string() == REDIRECT_BLOCKED => return End::Failed(e.to_string()),
+                Err(e) if e.is::<Trouble>() => return End::Lost(e.to_string()),
                 Err(e) => return End::Broken(e.to_string()),
             }
         }
@@ -343,6 +350,7 @@ impl Transfer {
                     return Ok(false);
                 };
                 progress.set(offset, total, seen(answer));
+                progress.from.store(offset, Relaxed);
                 if free_space(folder)? < total - offset + self.reserved + SPARE {
                     begin = Some(Err(Some(
                         "Not enough free disk space for this video. Free space or choose another folder in Settings > Downloads.",
@@ -379,7 +387,8 @@ impl Transfer {
         }
         match begin {
             Some(Err(Some(text))) => return Ok(Some(End::Failed(text.into()))),
-            Some(Err(None)) => bail!("HTTP status {status}"),
+            Some(Err(None)) if matches!(status, 401 | 404 | 410) => bail!("HTTP status {status}"),
+            Some(Err(None)) => return Ok(Some(End::Lost(format!("HTTP status {status}")))),
             Some(Ok(Begin::Changed)) => return Ok(None),
             Some(Ok(Begin::Whole)) => {
                 progress.set(have, have, self.seen());
@@ -391,7 +400,7 @@ impl Transfer {
         Ok(Some(match written == size && size > 0 {
             true => End::Done,
             false if progress.stop.load(Relaxed) => End::Stopped,
-            false => bail!("Incomplete file"),
+            false => End::Lost("Incomplete file".into()),
         }))
     }
 }
@@ -833,7 +842,7 @@ mod tests {
             ("200 OK\r\nContent-Length: 3\r\nETag: \"b\"", b"new"),
         ]);
         let mut t = Try::new("resume", b"");
-        assert!(matches!(t.run(&url), End::Broken(_)));
+        assert!(matches!(t.run(&url), End::Lost(_)));
         assert_eq!((&t.has()[..], t.total), (&b"01234"[..], 10));
         assert_eq!(t.run(&url), End::Done);
         assert_eq!(t.has(), b"0123456789");
@@ -880,11 +889,30 @@ mod tests {
             };
             assert!(e.contains(text), "{e}");
         }
-        let (url, _) = server(vec![("500 X\r\nContent-Length: 0", b"")]);
-        assert_eq!(
-            Try::new("refuse", b"").run(&url),
-            End::Broken("HTTP status 500".into())
-        );
+        type Why = fn(String) -> End;
+        for (status, end) in [
+            (401, End::Broken as Why),
+            (404, End::Broken),
+            (410, End::Broken),
+            (403, End::Lost),
+            (429, End::Lost),
+            (500, End::Lost),
+            (503, End::Lost),
+        ] {
+            let head: &str = format!("{status} X\r\nContent-Length: 0").leak();
+            let (url, _) = server(vec![(head, b"")]);
+            let text = format!("HTTP status {status}");
+            assert_eq!(Try::new("refuse", b"").run(&url), end(text));
+        }
+        // Nobody answers, and a disk that doesn't take the file.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let url = format!("http://{}/a.mkv", closed.unwrap());
+        assert!(matches!(Try::new("refuse", b"").run(&url), End::Lost(_)));
+        let (url, _) = server(vec![("200 OK\r\nContent-Length: 3", b"new")]);
+        let mut t = Try::new("disk", b"");
+        std::fs::remove_file(&t.part).unwrap();
+        std::fs::create_dir(&t.part).unwrap();
+        assert!(matches!(t.run(&url), End::Broken(_)));
         // A part nobody knows anything about.
         let (url, _) = server(vec![("200 OK\r\nContent-Length: 3", b"new")]);
         let mut t = Try::new("refuse", b"old and longer");

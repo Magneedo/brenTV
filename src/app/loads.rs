@@ -9,7 +9,7 @@ use crate::kind::SERIES;
 use crate::media::{self, End, Progress, Transfer};
 use crate::state::{Download, Episode, Loaded};
 use crate::store::{Item, Show, season_name};
-use crate::util::{now, size};
+use crate::util::{clock, now, size};
 
 /// What to do with a download once it has stopped.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +52,18 @@ const TAKEN: &str = "A file already uses this name. Rename or move it before dow
 const HLS: &str =
     "Downloads need a direct video file. HLS playlists cannot be saved as a single resumable file.";
 const INTERRUPTED: &str = "Download interrupted. Check the connection and folder, then retry.";
+
+/// Tries in a row for what probably stays broken: 14 seconds.
+const FEW: u32 = 4;
+/// And for a lost connection: about eight minutes, twice as long a wait each
+/// time up to two minutes.
+const MANY: u32 = 10;
+
+/// Seconds until a download that failed is tried again.
+fn wait(job: &Download) -> Option<i64> {
+    let left = job.retry_at - now();
+    (job.state == Loaded::Queued && job.attempts > 0 && left > 0).then_some(left)
+}
 
 impl App {
     pub(super) fn job(&mut self, id: u64) -> Option<&mut Download> {
@@ -140,6 +152,7 @@ impl App {
             total: 0,
             attempts: 0,
             retry_at: 0,
+            furthest: 0,
             etag: None,
             modified: None,
             note: None,
@@ -262,7 +275,7 @@ impl App {
         let item = job.key.as_ref().and_then(|k| self.store.find(k));
         let Some(item) = item.filter(|i| self.store.identity(i) == job.identity) else {
             let text = "The source or video changed. Cancel this job and download it again.";
-            return self.download_failed(job.id, text.into(), false);
+            return self.download_failed(job.id, text.into(), 0);
         };
         let other = |d: &&Download| d.id != job.id && d.state == Loaded::Loading;
         let rest = self
@@ -362,8 +375,9 @@ impl App {
                 }
             }
             (None, End::Stopped) => self.queue_download(id, 0),
-            (None, End::Failed(text)) => self.download_failed(id, text, false),
-            (None, End::Broken(_)) => self.download_failed(id, INTERRUPTED.into(), true),
+            (None, End::Failed(text)) => self.download_failed(id, text, 0),
+            (None, End::Broken(_)) => self.download_failed(id, INTERRUPTED.into(), FEW),
+            (None, End::Lost(_)) => self.download_lost(id, load.progress.from.load(Relaxed)),
         }
         self.store.touch();
         self.store.save();
@@ -376,17 +390,30 @@ impl App {
         }
     }
 
-    /// `again`: it may work later without the person.
-    pub(super) fn download_failed(&mut self, id: u64, text: String, again: bool) {
+    /// Tries again later, and patiently as long as each try gets further. One
+    /// that began anew doesn't count: some servers can't go on, and would send
+    /// the same bytes for ever.
+    fn download_lost(&mut self, id: u64, from: i64) {
+        if let Some(job) = self.job(id) {
+            if job.bytes > job.furthest && (from > 0 || job.furthest == 0) {
+                job.attempts = 0;
+            }
+            job.furthest = job.furthest.max(job.bytes);
+        }
+        self.download_failed(id, INTERRUPTED.into(), MANY);
+    }
+
+    /// `tries`: after how many in a row it is left to the person.
+    pub(super) fn download_failed(&mut self, id: u64, text: String, tries: u32) {
         if let Some(job) = self.job(id) {
             job.attempts += 1;
             job.note = Some(text);
-            job.state = if again && job.attempts < 4 {
+            job.state = if job.attempts < tries {
                 Loaded::Queued
             } else {
                 Loaded::Failed
             };
-            job.retry_at = now() + (1 << job.attempts.clamp(1, 5));
+            job.retry_at = now() + (1 << job.attempts.clamp(1, 7));
         }
         self.store.touch();
     }
@@ -396,11 +423,11 @@ impl App {
         let Some(job) = self.job(id) else { return };
         if Path::new(&job.file).exists() {
             let text = "The destination already exists. Move it before retrying.";
-            return self.download_failed(id, text.into(), false);
+            return self.download_failed(id, text.into(), 0);
         }
         match std::fs::rename(job.part(), &job.file) {
             Ok(()) => self.download_complete(id),
-            Err(_) => self.download_failed(id, INTERRUPTED.into(), true),
+            Err(_) => self.download_failed(id, INTERRUPTED.into(), FEW),
         }
     }
 
@@ -451,6 +478,7 @@ impl App {
     fn resume_download(&mut self, id: u64) {
         if let Some(job) = self.job(id) {
             (job.state, job.attempts, job.retry_at, job.note) = (Loaded::Queued, 0, 0, None);
+            job.furthest = 0;
         }
         self.store.touch();
         self.pump();
@@ -562,6 +590,7 @@ impl App {
         let text = match () {
             _ if failed => "Download needs attention".into(),
             _ if converting => "Preparing MP4".into(),
+            _ if all().all(|d| wait(d).is_some()) => "Waiting to retry".into(),
             _ => {
                 let plural = if count == 1 { "" } else { "s" };
                 let part = part.map_or(String::new(), |p| format!(" · {}%", (p * 100.0) as u32));
@@ -705,10 +734,15 @@ impl App {
             let text = "Keep brenTV open. The original is removed once the MP4 is ready.";
             inside.text(ui, text, 13.0, DIM);
         }
-        if let Some(note) = &job.note {
+        let wait = wait(job);
+        if let Some(left) = wait {
+            let text = format!("Download interrupted. Next try in {}.", clock(left));
+            inside.text(ui, &text, 13.0, DIM);
+            ui.wake_at(ui.now + 1.0);
+        } else if let Some(note) = &job.note {
             inside.text(ui, note, 13.0, DIM);
         }
-        if job.state == Loaded::Queued {
+        if job.state == Loaded::Queued && wait.is_none() {
             let text = "Waiting for a download slot or a provider connection";
             inside.text(ui, text, 13.0, DIM);
         }
@@ -754,6 +788,10 @@ impl App {
                 false => app.cancel_download(id),
             }));
         }
+        // At the end: when the wait is over, no other button takes its place.
+        if wait.is_some() && wrap.button(ui, Kind::Plain, Some(icons::REFRESH), "Retry now") {
+            act = Some(Box::new(move |app| app.resume_download(id)));
+        }
         let bottom = wrap.bottom() + 10.0;
         ui.set_height(height, bottom - top);
         c.y = bottom + 10.0;
@@ -766,5 +804,188 @@ impl App {
     /// Plays a file, with the others of its folder around it.
     pub fn play_file(&mut self, path: &Path, all: Arc<Vec<Item>>) {
         self.play(file_item(path), Among::Items(all));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::MutexGuard;
+
+    use super::*;
+    use crate::state::Source;
+
+    /// An app with one download, which nothing starts: it has no source.
+    struct Try(App, #[expect(dead_code)] MutexGuard<'static, ()>);
+
+    impl Try {
+        fn new(name: &str) -> Try {
+            let alone = jobs::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+            let name = format!("brentv-loads-{}-{name}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut app = App::new(&folder);
+            app.store.state.downloads = vec![Download {
+                id: 1,
+                key: None,
+                title: "Film".into(),
+                identity: 0,
+                file: folder.join("film.mkv").to_string_lossy().into(),
+                state: Loaded::Queued,
+                bytes: 0,
+                total: 0,
+                attempts: 0,
+                retry_at: 0,
+                furthest: 0,
+                etag: None,
+                modified: None,
+                note: None,
+                original: None,
+                throwaway: false,
+                made: None,
+            }];
+            Try(app, alone)
+        }
+
+        /// A run that went on at `from` and ended with `bytes`. How long the
+        /// next one waits, or nothing if there is none.
+        fn run(&mut self, from: i64, bytes: i64, end: End) -> Option<i64> {
+            let progress = Arc::new(Progress::default());
+            progress.from.store(from, Relaxed);
+            progress.bytes.store(bytes, Relaxed);
+            progress.total.store(1000, Relaxed);
+            self.0.loads.running.push(Load {
+                id: 1,
+                source: 1,
+                progress,
+                then: None,
+                speed: 0.0,
+                from: (Instant::now(), 0),
+            });
+            let at = now();
+            self.0.download_ended(1, end);
+            let job = self.0.job(1).unwrap();
+            assert!(matches!(job.state, Loaded::Queued | Loaded::Failed));
+            (job.state == Loaded::Queued).then_some(job.retry_at - at)
+        }
+    }
+
+    impl Drop for Try {
+        fn drop(&mut self) {
+            jobs::finish();
+            jobs::replies();
+            let _ = std::fs::remove_dir_all(&self.0.store.folder);
+        }
+    }
+
+    fn lost() -> End {
+        End::Lost("no answer".into())
+    }
+
+    #[test]
+    fn downloads_outlive_an_outage_but_not_for_ever() {
+        let mut t = Try::new("outage");
+        let waits: Vec<i64> = std::iter::from_fn(|| t.run(0, 0, lost()))
+            .take(99)
+            .collect();
+        assert_eq!(waits.len(), 9);
+        assert!(
+            (510..=519).contains(&waits.iter().sum::<i64>()),
+            "{waits:?}"
+        );
+        // The person tries again, and all of it begins anew.
+        t.0.resume_download(1);
+        assert!(t.run(0, 0, lost()).is_some_and(|wait| wait <= 3));
+        drop(t);
+        // What the server doesn't have and what the disk refuses end early,
+        // also when some bytes arrived.
+        for (name, bytes) in [("gone", 0), ("disk", 100)] {
+            let mut t = Try::new(name);
+            let broken = |i| End::Broken(format!("{i}"));
+            let tries = (1..99).find(|i| t.run(bytes * i, bytes * (i + 1), broken(*i)).is_none());
+            assert_eq!(tries, Some(4), "{name}");
+        }
+        let mut t = Try::new("refused");
+        assert_eq!(t.run(0, 0, End::Failed("no file".into())), None);
+    }
+
+    struct Nothing;
+    impl System for Nothing {
+        fn copy(&mut self, _: &str) {}
+        fn paste(&mut self) -> Option<String> {
+            None
+        }
+        fn open(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn a_wait_is_shown_and_can_be_cut_short() {
+        let mut t = Try::new("wait");
+        let mut ui = Ui::new(Box::new(Nothing));
+        ui.resize(1000, 800, 1.0);
+        ui.listen = true;
+        // Without a source there is only the page that asks for one.
+        t.0.store.add_source(Source::new(SourceKind::File));
+        t.0.go(Place::Downloads);
+        let look = |t: &mut Try, ui: &mut Ui| {
+            // What slides in has arrived.
+            ui.now += 1.0;
+            for _ in 0..5 {
+                ui.begin();
+                t.0.pass(ui);
+                if !ui.end() {
+                    break;
+                }
+            }
+            ui.elements()
+        };
+        let find = |all: &[Element], text: &str| {
+            let found = all.iter().find(|e| e.text.contains(text));
+            found.map(|e| (e.id, e.text.clone()))
+        };
+        for _ in 0..6 {
+            t.run(0, 0, lost());
+        }
+        assert!(find(&look(&mut t, &mut ui), "Waiting to retry").is_some());
+        t.0.loads.shown = true;
+        let all = look(&mut t, &mut ui);
+        let (_, text) = find(&all, "Next try").unwrap();
+        assert!(text.contains(" in 1:0"), "{text}");
+        assert!(find(&all, "download slot").is_none());
+        // The seconds go on without an event.
+        assert!(ui.next().is_some_and(|at| at <= ui.now + 1.0));
+        ui.activate(find(&all, "Retry now").unwrap().0);
+        let all = look(&mut t, &mut ui);
+        let job = t.0.job(1).unwrap();
+        assert!(job.state == Loaded::Queued && job.attempts == 0 && job.retry_at <= now());
+        assert!(find(&all, "Next try").is_none() && find(&all, "Retry now").is_none());
+        assert!(find(&all, "download slot").is_some());
+        // Nothing to cut short for one that has not failed.
+        t.0.queue_download(1, now() + 60);
+        assert!(find(&look(&mut t, &mut ui), "Retry now").is_none());
+    }
+
+    #[test]
+    fn only_downloads_that_get_further_go_on() {
+        // Cut off again and again, and each time a little further.
+        let mut t = Try::new("further");
+        for i in 0..50 {
+            let wait = t.run(i * 10, i * 10 + 10, lost());
+            assert!(wait.is_some_and(|wait| wait <= 3), "{i}: {wait:?}");
+        }
+        // Then it stays where it is.
+        let more = std::iter::from_fn(|| t.run(500, 500, lost()))
+            .take(99)
+            .count();
+        assert_eq!(more, 8);
+        drop(t);
+        // A server that begins anew each time, even if more comes each time.
+        let mut t = Try::new("anew");
+        let runs = (1..99).find(|i| t.run(0, i * 10, lost()).is_none());
+        assert_eq!(runs, Some(10));
+        drop(t);
+        // Or every other time, and never further than before.
+        let mut t = Try::new("both");
+        let runs = (0..99).find(|i| t.run(i % 2 * 200, 200 + i % 2 * 200, lost()).is_none());
+        assert_eq!(runs, Some(10));
     }
 }

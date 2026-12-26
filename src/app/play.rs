@@ -1329,6 +1329,7 @@ mod tests {
         if Command::new("mpv").arg("--version").output().is_err() {
             return;
         }
+        let _alone = jobs::ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let folder = std::env::temp_dir().join(format!("brentv-films-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = App::new(&folder);

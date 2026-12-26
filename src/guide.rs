@@ -548,7 +548,7 @@ struct Entry {
 }
 
 /// What runs on the channels in view. Asks for one channel after the other,
-/// and again when a programme ends.
+/// the one that waits longest first, and again when a programme ends.
 #[derive(Default)]
 pub struct Titles {
     entries: HashMap<Who, Entry>,
@@ -595,7 +595,7 @@ impl Titles {
     /// to look again.
     pub fn next(&mut self, view: &[Who]) -> (Option<Who>, Option<i64>) {
         let (at, mut wait) = (millis(), i64::MAX);
-        let mut first: Option<(i64, Who)> = None;
+        let mut first: Option<((i64, i64), Who)> = None;
         for who in view.iter().take(128) {
             let entry = self.entries.get(who);
             if let Some((entry, data)) = entry.and_then(|e| Some((e, e.data.as_ref()?))) {
@@ -609,23 +609,28 @@ impl Titles {
                     .filter(|t| *t > at);
                 wait = changes.fold(wait, i64::min);
             }
-            let retry = entry
-                .map_or(0, |e| e.retry)
-                .max(self.failed.get(&who.0).copied().unwrap_or(0));
-            if first.is_none_or(|f| retry < f.0) {
-                first = Some((retry, *who));
+            // After a pause of the source the one that failed comes last, or
+            // it would hold back the others again.
+            let own = entry.map_or(0, |e| e.retry);
+            let retry = own.max(self.failed.get(&who.0).copied().unwrap_or(0));
+            if first.is_none_or(|f| (retry, own) < f.0) {
+                first = Some(((retry, own), *who));
             }
         }
-        if let Some((retry, who)) = first.filter(|_| !self.busy) {
+        if let Some(((retry, _), who)) = first.filter(|_| !self.busy) {
             let when = (retry * 1000).max(self.next);
             if when <= at {
                 self.busy = true;
-                self.next = at + 500;
                 return (Some(who), None);
             }
             wait = wait.min(when);
         }
         (None, (wait < i64::MAX).then_some(wait - at))
+    }
+
+    /// Leaves a moment until the next question: providers mind.
+    pub fn slow_down(&mut self) {
+        self.next = millis() + 500;
     }
 
     pub fn answer(&mut self, epoch: u32, who: Who, answer: Result<NowNext>, view: &[Who]) {
@@ -835,6 +840,33 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_that_fails_holds_back_no_others() {
+        let view: Vec<Who> = (0..12).map(|id| (1, id)).collect();
+        let bad = [0, 1, 5];
+        let (mut titles, mut asked) = (Titles::default(), vec![]);
+        // Until all were asked, half a minute after each failure.
+        for _ in 0..view.len() {
+            let who = titles.next(&view).0.expect("one is asked at once");
+            asked.push(who.1);
+            let failed = bad.contains(&who.1);
+            let answer = match failed {
+                true => Err(anyhow!("no")),
+                false => Ok(NowNext::default()),
+            };
+            titles.answer(0, who, answer, &view);
+            if failed {
+                let (none, wait) = titles.next(&view);
+                assert!(none.is_none() && wait.is_some_and(|w| (28_000..=30_000).contains(&w)));
+                titles.entries.values_mut().for_each(|e| e.retry -= 30);
+                titles.failed.values_mut().for_each(|t| *t -= 30);
+            }
+        }
+        assert_eq!(asked, (0..12).collect::<Vec<_>>());
+        // Those that failed are asked again, the first of them first.
+        assert_eq!(titles.next(&view).0, Some((1, 0)));
+    }
+
+    #[test]
     fn titles_ask_again_in_time() {
         let mut titles = Titles::default();
         let view = [(1, 1), (1, 2), (2, 1)];
@@ -855,7 +887,8 @@ mod tests {
         };
         titles.answer(0, (1, 1), Ok(data), &view);
         assert_eq!(titles.label((1, 1)).unwrap().0, "On");
-        // Not at once, and then the next one.
+        // Not at once if the provider was asked, and then the next one.
+        titles.slow_down();
         let (who, wait) = titles.next(&view);
         assert!(who.is_none() && wait.is_some_and(|w| w <= 500));
         titles.next = 0;
