@@ -159,6 +159,19 @@ pub enum Trouble {
     Other,
 }
 
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Trouble::Late => "The server took too long",
+            Trouble::NoConnection => "Could not reach the server",
+            Trouble::NotSecure => "The server offers no secure connection",
+            Trouble::Certificate => "The server's certificate could not be verified",
+            Trouble::Other => "The request failed",
+        })
+    }
+}
+impl std::error::Error for Trouble {}
+
 const TOO_MUCH: &str = "The server sent too much";
 pub const REDIRECT_BLOCKED: &str =
     "Provider redirect blocked. Check for a redirect loop or a switch from HTTPS to HTTP.";
@@ -189,15 +202,7 @@ pub fn send(request: &Request, sink: &mut Sink) -> Result<Answer> {
         if request.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(t.answer);
         }
-        if let Err(trouble) = sent {
-            bail!(match trouble {
-                Trouble::Late => "The server took too long",
-                Trouble::NoConnection => "Could not reach the server",
-                Trouble::NotSecure => "The server offers no secure connection",
-                Trouble::Certificate => "The server's certificate could not be verified",
-                Trouble::Other => "The request failed",
-            });
-        }
+        sent?;
         if !t.answer.is_redirect() {
             // An empty body: the sink still wants to know of the headers.
             t.body(&[]);

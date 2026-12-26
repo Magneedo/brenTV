@@ -589,6 +589,7 @@ fn jobs(db: &Db, saved: &HashMap<String, String>, state: &mut State) -> Result<(
             total: whole(&j["total"]),
             attempts: whole(&j["attempts"]) as u32,
             retry_at: whole(&j["retryAt"]),
+            furthest: 0,
             etag: text(&j["etag"]),
             modified: text(&j["lastModified"]),
             note: text(&j["error"]),

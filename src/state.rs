@@ -608,6 +608,9 @@ pub struct Download {
     pub total: i64,
     pub attempts: u32,
     pub retry_at: i64,
+    /// How many bytes there were at most when the connection was lost.
+    #[serde(default)]
+    pub furthest: i64,
     pub etag: Option<String>,
     pub modified: Option<String>,
     pub note: Option<String>,

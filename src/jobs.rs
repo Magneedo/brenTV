@@ -99,6 +99,9 @@ fn help(kind: Kind) {
 }
 
 static REPLIES: Mutex<Vec<Reply>> = Mutex::new(Vec::new());
+/// Replies go to whoever looks first, so tests with an app take turns.
+#[cfg(test)]
+pub static ALONE: Mutex<()> = Mutex::new(());
 /// Reaches the interface thread; set by the platform's shell.
 pub static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 

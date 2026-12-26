@@ -839,6 +839,10 @@ impl App {
             Some(crate::store::Id::Row(row)) => self.guide_place(row),
             _ => None,
         };
+        // A document is here already, or loaded once for all its channels.
+        if let Some(guide::Place::Provider(..)) = place {
+            self.titles.slow_down();
+        }
         let epoch = self.titles.epoch;
         work(
             move || match place {

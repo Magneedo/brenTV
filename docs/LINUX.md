@@ -111,6 +111,10 @@ goes on when you change the channel. Otherwise it saves what the player gets,
 until the channel changes. Some providers report more connections than they
 allow: if one stream cuts off another, set *Provider streams at once* to 1.
 
+A download that loses its connection goes on by itself. It gives up after ten
+tries in about eight minutes without getting any further. *Downloads* shows when
+the next try is, and *Retry now* doesn't wait for it.
+
 ## Window managers
 
 The window's app id is `xyz.brendynmarroquin.brentv`. In dwl with swallowing,

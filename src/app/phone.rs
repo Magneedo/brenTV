@@ -304,6 +304,7 @@ impl App {
                     total: size,
                     attempts: 0,
                     retry_at: 0,
+                    furthest: 0,
                     etag: None,
                     modified: None,
                     note: None,
@@ -391,7 +392,7 @@ impl App {
         match (then, made) {
             (Some(After::Remove), _) => self.remove_download(id, false),
             (_, Ok(Made(file))) => self.publish(id, file),
-            (None, Err(why)) if !why.is_empty() => self.download_failed(id, why, false),
+            (None, Err(why)) if !why.is_empty() => self.download_failed(id, why, 0),
             (then, Err(_)) => {
                 if let Some(job) = self.job(id) {
                     job.state = Loaded::Paused;
@@ -427,7 +428,7 @@ impl App {
         job.made = None;
         if !done {
             let text = "An MP4 already uses this name. Move it before retrying.";
-            return self.download_failed(id, text.into(), false);
+            return self.download_failed(id, text.into(), 0);
         }
         let size = std::fs::metadata(&job.file).map_or(job.total, |m| m.len() as i64);
         (job.bytes, job.total) = (size, size);
