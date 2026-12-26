@@ -580,9 +580,27 @@ fn save_memory() {
 
 fn main() {
     save_memory();
-    match std::env::args().nth(1).as_deref() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
         Some("--version") => return println!("{NAME} {VERSION}"),
-        Some("--help") => return println!("Usage: brentv"),
+        Some("--help") => return println!("Usage: brentv [--list-xtream SOURCE]"),
+        Some("--list-xtream") => {
+            let data = folder("XDG_DATA_HOME", ".local/share");
+            let Some(id) = args.next().and_then(|s| s.parse().ok()) else {
+                eprintln!("Usage: brentv --list-xtream SOURCE");
+                std::process::exit(2);
+            };
+            match brentv::store::xtream_list(&data, id) {
+                Ok(list) => {
+                    let _ = std::io::stdout().write_all(&list);
+                }
+                Err(e) => {
+                    eprintln!("brentv: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         _ => {}
     }
     let fail = |e: &dyn std::fmt::Display| -> ! {

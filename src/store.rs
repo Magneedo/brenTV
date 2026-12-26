@@ -1501,3 +1501,116 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&new, path)?;
     Ok(())
 }
+
+/// The terminal picker needs all three lists or none. Never open the store for
+/// writing or send a request to a running window.
+#[cfg(target_os = "linux")]
+pub fn xtream_list(folder: &Path, id: u32) -> Result<Vec<u8>> {
+    use crate::sqlite::{Db, Mode};
+    let db = Db::open(&folder.join("state.sqlite"), Mode::Read)?;
+    let mut sources = None;
+    db.each("SELECT value FROM part WHERE name = 'sources'", |c| {
+        sources = Some(serde_json::from_str::<Vec<Source>>(c.text(0)));
+    })?;
+    let source = sources
+        .context("No sources")??
+        .into_iter()
+        .find(|s| s.id == id && s.enabled && s.kind == SourceKind::Xtream)
+        .context("No such Xtream source")?;
+    picker_rows(folder, &source, now())
+}
+
+#[cfg(target_os = "linux")]
+fn picker_rows(folder: &Path, source: &Source, time: i64) -> Result<Vec<u8>> {
+    let stats = source.stats.as_ref().context("No refresh yet")?;
+    if stats.error.is_some()
+        || stats.finished != source.updated
+        || !(0..86400).contains(&time.saturating_sub(source.updated))
+    {
+        anyhow::bail!("Refresh the source first");
+    }
+    let mut rows = Vec::new();
+    for (kind, label) in [(LIVE, "Live"), (MOVIE, "Movie"), (SERIES, "Series")] {
+        let info = &stats.kinds[kind as usize];
+        let path = Part::path(folder, source.id, kind);
+        let part = Part::open(&path, source.id, kind)?;
+        if !source.imports[kind as usize]
+            || !info.enabled
+            || info.error.is_some()
+            || info.excluded != 0
+            || info.fetched as usize != part.count
+            || info.imported as usize != part.count
+            || part.count == 0
+            || !part.is_whole()
+        {
+            anyhow::bail!("Incomplete list");
+        }
+        for (row, id) in part.ids().iter().enumerate() {
+            let name = part.name(row);
+            if name.contains(['\r', '\n', '\0']) {
+                anyhow::bail!("Invalid name");
+            }
+            write!(rows, "{label} {name}\t{id}")?;
+            match kind {
+                LIVE => rows.extend_from_slice(b".ts"),
+                MOVIE => {
+                    let ext = part.link(row);
+                    if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        anyhow::bail!("Invalid extension");
+                    }
+                    write!(rows, ".{ext}")?;
+                }
+                _ => {}
+            }
+            rows.push(b'\n');
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn picker_needs_a_recent_complete_refresh() -> Result<()> {
+    let folder = std::env::temp_dir().join(format!("brentv-picker-{}", std::process::id()));
+    std::fs::create_dir(&folder)?;
+    let mut stats = Stats {
+        finished: 100,
+        ..Default::default()
+    };
+    for kind in [LIVE, MOVIE, SERIES] {
+        let mut list = catalog::Builder::default();
+        list.add(&catalog::Row {
+            id: 42,
+            name: "Title",
+            link: "mkv",
+            ..Default::default()
+        });
+        list.write(&Part::path(&folder, 1, kind), 1)?;
+        stats.kinds[kind as usize] = KindStats {
+            enabled: true,
+            fetched: 1,
+            imported: 1,
+            ..Default::default()
+        };
+    }
+    let mut source = Source {
+        id: 1,
+        imports: [true; 3],
+        updated: 100,
+        stats: Some(stats),
+        ..Default::default()
+    };
+    assert_eq!(
+        picker_rows(&folder, &source, 101)?,
+        b"Live Title\t42.ts\nMovie Title\t42.mkv\nSeries Title\t42\n"
+    );
+    assert!(picker_rows(&folder, &source, 86500).is_err());
+    assert!(picker_rows(&folder, &source, 99).is_err());
+    source.stats.as_mut().unwrap().kinds[1].excluded = 1;
+    assert!(picker_rows(&folder, &source, 101).is_err());
+    source.stats.as_mut().unwrap().kinds[1].excluded = 0;
+    std::fs::write(Part::path(&folder, 1, SERIES), b"bad")?;
+    assert!(picker_rows(&folder, &source, 101).is_err());
+    std::fs::remove_dir_all(folder)?;
+    Ok(())
+}
