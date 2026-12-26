@@ -93,6 +93,8 @@ unsafe impl Send for Db {}
 
 #[derive(Clone, Copy)]
 pub enum Mode {
+    #[cfg(target_os = "linux")]
+    Read = 1,
     Write = 2,
     Create = 6,
 }
