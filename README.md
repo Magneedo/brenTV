@@ -42,6 +42,11 @@ Linux (x86_64) and an unsigned app for iOS 15 or later.
 libcurl, SQLite and fontconfig, and ffmpeg for recordings. More in
 [docs/LINUX.md](docs/LINUX.md).
 
+**Arch Linux** (x86_64, Wayland). With `base-devel` installed, download
+`PKGBUILD` from the [releases](https://github.com/Magneedo/brenTV/releases) into
+an empty folder, read it through, and run `makepkg -si` there. It builds brenTV
+from source and installs it with pacman, along with what it needs.
+
 **iPhone and iPad.** Sign and install the IPA with a tool such as
 [SideStore](https://sidestore.io). More in [docs/IOS.md](docs/IOS.md).
 
