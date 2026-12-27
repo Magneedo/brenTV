@@ -3,6 +3,8 @@
 A small, fast IPTV player for Linux, iPhone and iPad: live TV, movies and
 series from Xtream Codes accounts, M3U links and M3U files.
 
+![Channels with what is on now, and the program guide; the channels are made up](docs/brentv.png)
+
 ## What it is
 
 One program of about 4 MB that starts at once and draws its own window. It is
