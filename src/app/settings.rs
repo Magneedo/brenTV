@@ -929,6 +929,10 @@ impl Page for Sections {
                     continue;
                 }
                 let top = c.y;
+                let height = ui.id(("height", i));
+                let known = ui.known_height(height, 72.0);
+                ui.fill(rect(c.r.x, top, c.r.w, known), 12.0, CARD);
+                let under = std::mem::replace(&mut ui.surface, CARD);
                 let place = c.take(72.0);
                 let inside = place.inset(BORDER, BORDER);
                 if ui.tile_before(ui.id(("section", i)), inside, *icon, title, more, 32.0).clicked {
@@ -942,7 +946,9 @@ impl Page for Sections {
                     body(self, app, &mut Rows { ui, c: &mut c });
                     c.y += 8.0;
                 }
-                ui.border(rect(place.x, top, place.w, c.y - top), 12.0, LINE, BORDER);
+                ui.surface = under;
+                ui.set_height(height, c.y - top);
+                ui.edge(rect(place.x, top, place.w, c.y - top), 12.0, false);
                 c.y += 12.0;
             }
             c.y - all.y + 8.0

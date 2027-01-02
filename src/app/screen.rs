@@ -371,7 +371,7 @@ impl Screen {
     fn menu(&mut self, app: &mut App, ui: &mut Ui, mut r: Rect) {
         ui.fill(r, 0.0, BACK);
         ui.sense(ui.id("menu"), r, TAP | PLAIN);
-        ui.fill(r.cut_left(BORDER), 0.0, LINE);
+        ui.line(r.cut_left(EDGE));
         let Some(on) = &app.player.on else { return };
         let (item, listed) = (on.item.clone(), on.listed.clone());
         let live = item.is_live();
@@ -442,7 +442,7 @@ impl Screen {
             if on {
                 ui.say(place, "Selected");
                 let line = rect(place.x, place.bottom() - 3.0, place.w, 3.0);
-                ui.fill(line, 0.0, if tap.focused { TEXT } else { ACCENT });
+                ui.fill(line, 0.0, if tap.focused { TEXT } else { MARK });
             }
             if std::mem::take(&mut self.arrive) {
                 ui.focus_on(ui.id(("tab", self.tab)));
@@ -556,7 +556,7 @@ impl Screen {
             };
             if !feeds.is_empty() {
                 c.take(8.0);
-                ui.fill(c.take(1.0), 0.0, LINE);
+                ui.line(c.take(EDGE));
                 let place = c.take(40.0).inset(16.0, 0.0);
                 ui.label(place, "Feeds (A / Shift+A)", Style::new(14.0), DIM);
                 let on = app.player.on.as_ref().map(|on| on.feed);
@@ -668,7 +668,7 @@ impl Screen {
 fn pick(ui: &mut Ui, id: Id, r: Rect, label: &str, on: bool) -> bool {
     let tap = ui.row(id, r, on);
     if tap.focused {
-        ui.border(r, 0.0, if on { TEXT } else { ACCENT }, BORDER);
+        ui.border(r, 0.0, TEXT, BORDER);
     }
     let mut inside = r.inset(16.0, 0.0);
     if on {

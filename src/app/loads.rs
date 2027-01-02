@@ -600,11 +600,12 @@ impl App {
         let width = ui.fonts.width(Style::new(14.0), &text).ceil() + 60.0;
         let place = rect(r.right() - width - 16.0, r.bottom() - 58.0, width, 44.0);
         let tap = ui.tap(ui.id("loads"), place);
-        ui.fill(place, 12.0, BACK);
+        ui.shadow(place);
+        ui.fill(place, 12.0, CARD);
         if tap.over || tap.down {
             ui.fill(place, 12.0, 0x1aeeeeee);
         }
-        ui.border(place, 12.0, if tap.focused { ACCENT } else { LINE }, BORDER);
+        ui.edge(place, 12.0, tap.focused);
         let mut inside = place.inset(14.0, 0.0);
         let icon = inside.cut_left(32.0);
         let shape = if failed {
@@ -683,7 +684,12 @@ impl App {
         let (top, id) = (c.y, job.id);
         let height = ui.id("card");
         let known = ui.known_height(height, 110.0);
-        ui.border(rect(c.r.x, top, c.r.w, known), 12.0, LINE, BORDER);
+        ui.fill(
+            rect(c.r.x, top, c.r.w, known),
+            12.0,
+            if ui.surface == CARD { BACK } else { CARD },
+        );
+        ui.edge(rect(c.r.x, top, c.r.w, known), 12.0, false);
         let mut inside = Column {
             r: c.r.inset(14.0, 0.0),
             y: top + 12.0,

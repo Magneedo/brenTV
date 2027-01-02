@@ -411,12 +411,11 @@ impl List {
                 } else if tap.over || tap.down {
                     ui.fill(place, 8.0, 0x1aeeeeee);
                 }
-                let edge = match (tap.focused, chosen) {
-                    (true, true) => TEXT,
-                    (_, true) | (true, _) => ACCENT,
-                    _ => LINE,
-                };
-                ui.border(place, 8.0, edge, BORDER);
+                if !chosen {
+                    ui.edge(place, 8.0, tap.focused);
+                } else if tap.focused {
+                    ui.border(place, 8.0, TEXT, BORDER);
+                }
                 let color = if !on {
                     0x60eeeeee
                 } else if chosen {
@@ -478,13 +477,13 @@ impl List {
         let movie = matches!(kind, Some(MOVIE | SERIES)) && !app.store.is_series(entry);
         let (mut menu, mut aside) = (None, tap.secondary);
         if seen {
-            let color = if here { ACCENT } else { LINE };
-            if here {
-                ui.fill(r, 12.0, ACCENT);
-            } else if tap.over || tap.down {
-                ui.fill(r, 12.0, 0x12eeeeee);
+            ui.fill(r, 12.0, if here { ACCENT } else { CARD });
+            if !here {
+                if tap.over || tap.down {
+                    ui.fill(r, 12.0, 0x12eeeeee);
+                }
+                ui.edge(r, 12.0, false);
             }
-            ui.border(r, 12.0, color, BORDER);
             let mut inside = r.inset(16.0, 0.0);
             let mut button = |ui: &mut Ui, place: Rect, icon: char, size: f32, tip: &str| {
                 let id = ui.id((tip, i));

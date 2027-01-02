@@ -284,7 +284,7 @@ impl Page for Timeline {
                 ui.label(place, &hour(time), Style::new(14.0), DIM);
             }
         });
-        ui.fill(rect(r.x, r.y - 1.0, r.w, 1.0), 0.0, LINE);
+        ui.line(rect(r.x, r.y - EDGE, r.w, EDGE));
 
         let rows = self.rows.clone();
         let row_at = |y: f32| (y / ROW).max(0.0) as usize;
@@ -294,6 +294,9 @@ impl Page for Timeline {
         ui.scroll(list, r, rows.len() as f32 * ROW, |ui, all| {
             let hours = rect(hours.x, r.y, hours.w, r.h);
             ui.sense(area, hours, DRAG | SIDEWAYS);
+            // Now: here between the programmes, and in them under their text.
+            let mark = rect(at(now()), r.y, 2.0, r.h);
+            ui.clipped(hours, |ui| ui.fill(mark, 0.0, MARK));
             let seen = row_at(r.y - all.y)..(row_at(r.bottom() - all.y) + 1).min(rows.len());
             for (i, entry) in rows[seen.clone()].iter().enumerate() {
                 let Entry::Row(row) = *entry else { continue };
@@ -321,7 +324,7 @@ impl Page for Timeline {
                                     continue;
                                 }
                                 let id = ui.id(("programme", row, n));
-                                if programme(app, ui, id, place, hours.x, p, *entry) {
+                                if programme(app, ui, id, place, hours.x, p, *entry, mark) {
                                     pressed = Some((*entry, p.clone()));
                                 }
                             }
@@ -335,10 +338,6 @@ impl Page for Timeline {
                     again = Some(row);
                 }
                 ui.label_at(line, text, Style::new(14.0), DIM, Align::Center);
-            }
-            let now = at(now());
-            if now >= hours.x && now < hours.right() {
-                ui.fill(rect(now, r.y, 2.0, r.h), 0.0, ACCENT);
             }
         });
         if let Some(row) = again {
@@ -369,6 +368,7 @@ fn programme(
     left: f32,
     p: &Programme,
     entry: Entry,
+    mark: Rect,
 ) -> bool {
     let tap = ui.tap(id, place);
     let runs = p.start <= now() && now() < p.stop;
@@ -378,13 +378,13 @@ fn programme(
         if tap.over || tap.down {
             0xff333333
         } else if runs {
-            0xff2c2c2c
+            CARD
         } else {
             BACK
         },
     );
-    let edge = if tap.focused { ACCENT } else { LINE };
-    ui.border(place, 8.0, edge, if tap.focused { BORDER } else { 1.0 });
+    ui.edge(place, 8.0, tap.focused);
+    ui.clipped(place, |ui| ui.fill(mark, 0.0, MARK));
     let times = format!("{} – {}", hour(p.start), hour(p.stop));
     ui.say(place, &format!("{times} {}", p.title));
     let times = if place.w < 130.0 {
