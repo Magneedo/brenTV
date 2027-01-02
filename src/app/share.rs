@@ -342,7 +342,7 @@ impl Page for Sharing {
                 c.text(ui, self.problem, 14.0, URGENT);
             }
             c.y += 24.0;
-            ui.fill(c.take(1.0), 0.0, LINE);
+            ui.line(c.take(EDGE));
             c.y += 24.0;
             ui.label(c.take(30.0), "Sync with a file", Style::new(22.0), TEXT);
             c.y += 8.0;

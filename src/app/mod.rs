@@ -597,7 +597,7 @@ impl App {
         if r.is_empty() {
             return;
         }
-        ui.fill(r.cut_top(BORDER), 0.0, LINE);
+        ui.line(r.cut_top(EDGE));
         let pages = self.store.state.settings.pages();
         let width = r.w / pages.len() as f32;
         for (i, page) in pages.iter().enumerate() {
@@ -616,7 +616,7 @@ impl App {
                 ui.fill(pill, 16.0, 0x1aeeeeee);
             }
             if tap.focused {
-                ui.border(pill, 16.0, if on { TEXT } else { ACCENT }, BORDER);
+                ui.border(pill, 16.0, if on { TEXT } else { MARK }, BORDER);
             }
             let color = if on { TEXT } else { DIM };
             ui.icon(pill, icon_of(*page), 24.0, color);

@@ -934,7 +934,8 @@ fn card(app: &mut App, ui: &mut Ui, c: &mut Column, r: &Recording) {
     let top = c.y;
     let height = ui.id("card");
     let known = ui.known_height(height, 110.0);
-    ui.border(rect(c.r.x, top, c.r.w, known), 12.0, LINE, BORDER);
+    ui.fill(rect(c.r.x, top, c.r.w, known), 12.0, CARD);
+    ui.edge(rect(c.r.x, top, c.r.w, known), 12.0, false);
     let mut inside = Column {
         r: c.r.inset(14.0, 0.0),
         y: top + 12.0,

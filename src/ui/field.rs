@@ -120,7 +120,10 @@ impl Ui {
         f.anchor = f.anchor.min(f.text.len());
         let tap = self.sense(id, r, TAP | DRAG | FOCUS | WRITE);
         let active = self.focused() == Some(id) && self.is_top();
-        self.border(r, 12.0, if active { ACCENT } else { LINE }, BORDER);
+        if look.label.is_empty() && self.surface == BACK {
+            self.fill(r, 12.0, CARD);
+        }
+        self.edge(r, 12.0, active);
         self.caption(r, look.label, if active { TEXT } else { DIM });
         let mut inside = r.inset(14.0, BORDER);
         if let Some(icon) = look.icon {
@@ -251,7 +254,7 @@ impl Ui {
         }
         self.clipped(inside, |ui| {
             if text.is_empty() {
-                ui.label(inside, look.hint, style, 0xff888888);
+                ui.label(inside, look.hint, style, 0xff9e9e9e);
             }
             if active && !f.selected().is_empty() {
                 let range = f.selected();

@@ -423,7 +423,7 @@ final class Canvas: UIView, UITextFieldDelegate, UIScrollViewDelegate {
     view.textColor = Canvas.ink
     view.attributedPlaceholder = NSAttributedString(
       string: String(cString: wanted.hint),
-      attributes: [.foregroundColor: UIColor(white: 0x88 / 255, alpha: 1)])
+      attributes: [.foregroundColor: UIColor(white: 0x9e / 255, alpha: 1)])
     view.isSecureTextEntry = wanted.secret
     view.keyboardType = [.default, .URL, .numbersAndPunctuation][Int(wanted.keys)]
     view.keyboardAppearance = .dark

@@ -157,12 +157,16 @@ impl Setup {
                     if on {
                         ACCENT
                     } else if tap.over {
-                        0xff2c2c2c
+                        0xff333333
                     } else {
-                        BACK
+                        CARD
                     },
                 );
-                ui.border(place, 12.0, if tap.focused { TEXT } else { LINE }, BORDER);
+                if !on {
+                    ui.edge(place, 12.0, tap.focused);
+                } else if tap.focused {
+                    ui.border(place, 12.0, TEXT, BORDER);
+                }
                 ui.label(place.inset(16.0, 0.0), name, Style::new(16.0), TEXT);
                 if tap.clicked && on {
                     self.next(app, ui);
